@@ -1798,7 +1798,7 @@ index 87dc234..6e147ff 100644
      }
  }
 diff --git a/src/runtime/events.rs b/src/runtime/events.rs
-index 7db643f..db42ee4 100644
+index 7db643f..ab0bb93 100644
 --- a/src/runtime/events.rs
 +++ b/src/runtime/events.rs
 @@ -416,9 +416,15 @@ impl Runtime {
@@ -1981,7 +1981,33 @@ index 7db643f..db42ee4 100644
                  return;
              }
              // Mouse object: moving the real pointer (80 / 81) isn't done.
-@@ -2513,8 +2600,9 @@ impl Runtime {
+@@ -2214,13 +2301,23 @@ impl Runtime {
+                 }
+             }
+             (_, 2) => {
++                // Fusion 2.5+ fuses consecutive SetX + SetY into action 2 with 2 params (x, y).
+                 let x = self.eval_param(a, 0, sel, cur).as_f64();
+-                let y = self.instances[idx].y;
++                let y = if a.params.len() >= 2 {
++                    self.eval_param(a, 1, sel, cur).as_f64()
++                } else {
++                    self.instances[idx].y
++                };
+                 self.instances[idx].set_position(x, y);
+             }
+             (_, 3) => {
++                // Fusion 2.5+ fuses consecutive SetY + SetX into action 3 with 2 params (y, x).
+                 let y = self.eval_param(a, 0, sel, cur).as_f64();
+-                let x = self.instances[idx].x;
++                let x = if a.params.len() >= 2 {
++                    self.eval_param(a, 1, sel, cur).as_f64()
++                } else {
++                    self.instances[idx].x
++                };
+                 self.instances[idx].set_position(x, y);
+             }
+             (_, 4) => {
+@@ -2513,8 +2610,9 @@ impl Runtime {
                  self.instances[idx].font_face = (!face.trim().is_empty()).then_some(face);
              }
              (_, 51) => {
@@ -1993,7 +2019,7 @@ index 7db643f..db42ee4 100644
              }
              (_, 56) => {
                  if let Some(c) =
-@@ -2767,6 +2855,15 @@ pub(super) fn player_index(object_info: u16) -> usize {
+@@ -2767,6 +2865,15 @@ pub(super) fn player_index(object_info: u16) -> usize {
  /// "start of frame" when the frame begins, and input conditions ("upon pressing a key",
  /// "user clicks", "user clicks on an object") when the input arrives.
  fn trigger_kind(group: &EventGroup) -> Trigger {
