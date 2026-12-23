@@ -1,0 +1,13 @@
+afterdream/bin/klikcore.aarch64
+afterdream/gamedata/*
+!afterdream/gamedata/.gitkeep
+afterdream/saves/*
+!afterdream/saves/.gitkeep
+afterdream/log*.txt
+afterdream/no_crt
+work/
+out/
+*.exe
+*.zip
+*.log
+.DS_Store

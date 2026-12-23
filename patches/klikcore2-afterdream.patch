@@ -1,0 +1,2695 @@
+diff --git a/src/ctf_loader/cca.rs b/src/ctf_loader/cca.rs
+index 0e035eb..71753a2 100644
+--- a/src/ctf_loader/cca.rs
++++ b/src/ctf_loader/cca.rs
+@@ -275,6 +275,8 @@ pub fn load(file: Blob, path: PathBuf) -> Result<GameData> {
+         sounds,
+         music,
+         fonts: Default::default(),
++        binary_files: Vec::new(),
++        shaders: Vec::new(),
+         chunks: Vec::new(),
+         warnings,
+         icon: None,
+@@ -348,7 +350,7 @@ fn read_frame(b: &[u8], f: usize, base: u16, ctx: &mut Ctx, objects: &mut Vec<Ob
+         flags: 0,
+         password: None,
+         virtual_rect: None,
+-        layers: vec![Layer { flags: Layer::VISIBLE, x_coefficient: 1.0, y_coefficient: 1.0, background_count: 0, background_index: 0, name: String::new() }],
++        layers: vec![Layer { flags: Layer::VISIBLE, x_coefficient: 1.0, y_coefficient: 1.0, background_count: 0, background_index: 0, name: String::new(), effect: None }],
+         instances,
+         fade_in: None,
+         fade_out: None,
+@@ -357,6 +359,7 @@ fn read_frame(b: &[u8], f: usize, base: u16, ctx: &mut Ctx, objects: &mut Vec<Ob
+         events: None,
+         event_sheet,
+         palette: Some(palette),
++        effect: None,
+     })
+ }
+ 
+@@ -384,7 +387,7 @@ fn read_objects(b: &[u8], start: usize, end: usize, base: u16, ctx: &mut Ctx, ob
+         if !known || props_at + psz > end {
+             // An object whose record has a different layout (e.g. a text object holding a
+             // long text): keep its place in the numbering.
+-            objects.push(ObjectInfo { handle: base + index, type_id: -1, kind: ObjectKind::Unknown(-1), name: cstr(b, n, 40), flags: 0, ink_effect: 0, ink_effect_param: 0, properties: None, props: ObjectProperties::None });
++            objects.push(ObjectInfo { handle: base + index, type_id: -1, kind: ObjectKind::Unknown(-1), name: cstr(b, n, 40), flags: 0, ink_effect: 0, ink_effect_param: 0, shader: None, properties: None, props: ObjectProperties::None });
+             index += 1;
+             n += 68;
+             continue;
+@@ -461,7 +464,7 @@ fn read_objects(b: &[u8], start: usize, end: usize, base: u16, ctx: &mut Ctx, ob
+                 (kind, ObjectProperties::Common(Box::new(c)))
+             }
+         };
+-        objects.push(ObjectInfo { handle, type_id: kind_id, kind, name, flags: 0, ink_effect: 0, ink_effect_param: 0, properties: None, props });
++        objects.push(ObjectInfo { handle, type_id: kind_id, kind, name, flags: 0, ink_effect: 0, ink_effect_param: 0, shader: None, properties: None, props });
+         n += 74 + psz.max(1);
+     }
+ }
+diff --git a/src/ctf_loader/chunk.rs b/src/ctf_loader/chunk.rs
+index d6138bf..747acfc 100644
+--- a/src/ctf_loader/chunk.rs
++++ b/src/ctf_loader/chunk.rs
+@@ -37,6 +37,7 @@ pub mod id {
+     /// zlib-packed property blocks found through an offset table.
+     pub const OBJECT_HEADERS_2: u16 = 0x2253;
+     pub const OBJECT_NAMES_2: u16 = 0x2254;
++    pub const OBJECT_SHADERS_2: u16 = 0x2255;
+     pub const OBJECT_PROPERTIES_2: u16 = 0x2256;
+     pub const OBJECT_PROPERTY_OFFSETS_2: u16 = 0x2257;
+     pub const EXE_ONLY: u16 = 0x2240;
+diff --git a/src/ctf_loader/frame.rs b/src/ctf_loader/frame.rs
+index 9bc7c45..cefe445 100644
+--- a/src/ctf_loader/frame.rs
++++ b/src/ctf_loader/frame.rs
+@@ -13,6 +13,8 @@ pub struct Layer {
+     pub background_count: u32,
+     pub background_index: u32,
+     pub name: String,
++    /// Optional layer effect from FrameLayerEffects (0x3345).
++    pub effect: Option<super::shaders::LayerEffect>,
+ }
+ 
+ impl Layer {
+@@ -113,6 +115,8 @@ pub struct Frame {
+     pub event_sheet: Events,
+     /// 256-colour palette (palette-based games).
+     pub palette: Option<Vec<[u8; 4]>>,
++    /// Optional whole-frame effect from FrameEffects (0x3349).
++    pub effect: Option<super::shaders::LayerEffect>,
+ }
+ 
+ impl Frame {
+@@ -184,9 +188,19 @@ impl Frame {
+                                 background_count: r.read_u32()?,
+                                 background_index: r.read_u32()?,
+                                 name: r.read_cstring(unicode)?,
++                                effect: None,
+                             });
+                         }
+                     }
++                    id::FRAME_LAYER_EFFECTS => {
++                        let effects = super::shaders::parse_frame_layer_effects(&body, f.layers.len());
++                        for (layer, eff) in f.layers.iter_mut().zip(effects.into_iter()) {
++                            layer.effect = eff;
++                        }
++                    }
++                    id::FRAME_EFFECTS => {
++                        f.effect = super::shaders::parse_frame_effect(&body);
++                    }
+                     id::FRAME_ITEM_INSTANCES => {
+                         let n = r.read_u32()?;
+                         for _ in 0..n {
+@@ -228,6 +242,7 @@ impl Frame {
+                 background_count: 0,
+                 background_index: 0,
+                 name: "Layer 1".into(),
++                effect: None,
+             });
+         }
+         Ok(f)
+diff --git a/src/ctf_loader/images.rs b/src/ctf_loader/images.rs
+index 45471e1..5e5c8e9 100644
+--- a/src/ctf_loader/images.rs
++++ b/src/ctf_loader/images.rs
+@@ -380,14 +380,42 @@ impl ImageEntry {
+         if self.lz4 {
+             let mut r = ByteReader::new(&self.compressed);
+             let size = r.read_u32()? as usize;
+-            let mut data = lz4_block(r.rest(), size)?;
++            let data = lz4_block(r.rest(), size)?;
+             let (w, h) = (self.width as usize, self.height as usize);
+             let bpp = if self.graphic_mode == 8 { 4 } else { 3 };
+-            data.resize(w * h * bpp, 0);
++            let color_len = w * h * bpp;
++            let arow = (w + 3) & !3;
++            let has_alpha_plane = self.flags & flags::ALPHA != 0
++                && data.len() >= color_len + arow * h;
+             let mut px = vec![0u8; w * h * 4];
+-            for (i, p) in data.chunks_exact(bpp).enumerate() {
+-                let a = if bpp == 4 { p[3] } else { 255 };
+-                px[i * 4..i * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], a]);
++            if has_alpha_plane {
++                let alpha = &data[color_len..];
++                for y in 0..h {
++                    for x in 0..w {
++                        let ci = (y * w + x) * bpp;
++                        let o = (y * w + x) * 4;
++                        let p = &data[ci..ci + bpp];
++                        px[o..o + 4].copy_from_slice(&[p[2], p[1], p[0], alpha[y * arow + x]]);
++                    }
++                }
++            } else {
++                // Fusion 2.5+ mode 8 without ALPHA flag stores BGRX (byte 3 == 0);
++                // treat as opaque with transparent color key unless byte 3 carries real alpha.
++                let bgrx_zero = bpp == 4
++                    && data.len() >= color_len
++                    && data[3..color_len].iter().step_by(4).all(|&a| a == 0);
++                let [tr, tg, tb, _] = self.transparent;
++                for (i, p) in data[..color_len.min(data.len())].chunks_exact(bpp).enumerate() {
++                    let (r, g, b) = (p[2], p[1], p[0]);
++                    let a = if bpp == 4 && !bgrx_zero {
++                        p[3]
++                    } else if self.flags & flags::ALPHA == 0 && r == tr && g == tg && b == tb {
++                        0
++                    } else {
++                        255
++                    };
++                    px[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
++                }
+             }
+             return Ok(RgbaImage { width: w as u32, height: h as u32, pixels: px });
+         }
+diff --git a/src/ctf_loader/mod.rs b/src/ctf_loader/mod.rs
+index 8df5475..08eaa64 100644
+--- a/src/ctf_loader/mod.rs
++++ b/src/ctf_loader/mod.rs
+@@ -16,11 +16,13 @@ pub mod objects;
+ pub mod old_inflate;
+ pub mod properties;
+ pub mod reader;
++pub mod shaders;
+ pub mod sounds;
+ 
+ use anyhow::{bail, Context, Result};
+ use chunk::{id, read_chunk_list, ChunkDecoder, RawChunk};
+-use reader::{decode_cstr, Blob, ByteReader};
++pub use reader::Blob;
++use reader::{decode_cstr, ByteReader};
+ use std::path::{Path, PathBuf};
+ 
+ pub use exe::{ContainerKind, PackFile};
+@@ -78,6 +80,10 @@ pub struct GameData {
+     pub sounds: SoundBank,
+     pub music: SoundBank,
+     pub fonts: FontBank,
++    /// Embedded binary files (0x2238): (original Windows path, file bytes).
++    pub binary_files: Vec<(String, Blob)>,
++    /// Custom HLSL shaders compiled into the app (0x2243).
++    pub shaders: Vec<shaders::ShaderDef>,
+ 
+     pub chunks: Vec<ChunkStat>,
+     pub warnings: Vec<String>,
+@@ -207,7 +213,7 @@ impl GameData {
+             })
+             .unwrap_or_default();
+ 
+-        let objects = match decode_id(id::FRAME_ITEMS, &mut warnings) {
++        let mut objects = match decode_id(id::FRAME_ITEMS, &mut warnings) {
+             Some(b) => objects::parse_frame_items(&b, unicode, build, old, &dec, &mut warnings)
+                 .unwrap_or_else(|e| {
+                     warnings.push(format!("object definitions: {e:#}"));
+@@ -232,6 +238,15 @@ impl GameData {
+                 Vec::new()
+             }
+         };
++        let shaders = decode_id(id::SHADERS, &mut warnings)
++            .map(|b| shaders::parse_shaders(&b))
++            .unwrap_or_default();
++        if let Some(b) = decode_id(id::OBJECT_SHADERS_2, &mut warnings) {
++            let refs = shaders::parse_object_shaders2(&b);
++            for (obj, sref) in objects.iter_mut().zip(refs.into_iter()) {
++                obj.shader = sref;
++            }
++        }
+         let object_index = objects
+             .iter()
+             .enumerate()
+@@ -303,6 +318,9 @@ impl GameData {
+         } else {
+             FontBank::parse(b, unicode, build)
+         });
++        let binary_files = decode_id(id::BINARY_FILES, &mut warnings)
++            .map(|b| parse_binary_files(&b, unicode))
++            .unwrap_or_default();
+ 
+         let chunk_stats = chunks
+             .iter()
+@@ -343,9 +361,42 @@ impl GameData {
+             sounds,
+             music,
+             fonts,
++            binary_files,
++            shaders,
+             chunks: chunk_stats,
+             warnings,
+             icon: icon::from_pe(&file),
+         })
+     }
+ }
++
++fn parse_binary_files(body: &Blob, unicode: bool) -> Vec<(String, Blob)> {
++    let mut r = ByteReader::new(body);
++    let Ok(count) = r.read_u32() else {
++        return Vec::new();
++    };
++    let mut out = Vec::with_capacity(count as usize);
++    for _ in 0..count {
++        let Ok(name_len) = r.read_u16() else { break };
++        let name = if unicode {
++            let Ok(bytes) = r.read_bytes(name_len as usize * 2) else { break };
++            let units: Vec<u16> = bytes
++                .chunks_exact(2)
++                .map(|c| u16::from_le_bytes([c[0], c[1]]))
++                .collect();
++            String::from_utf16_lossy(&units)
++        } else {
++            let Ok(bytes) = r.read_bytes(name_len as usize) else { break };
++            String::from_utf8_lossy(bytes).into_owned()
++        };
++        let Ok(data_len) = r.read_u32() else { break };
++        let start = r.pos();
++        if r.skip(data_len as usize).is_err() {
++            break;
++        }
++        if let Ok(slice) = body.slice(start..start + data_len as usize) {
++            out.push((name, slice));
++        }
++    }
++    out
++}
+diff --git a/src/ctf_loader/objects.rs b/src/ctf_loader/objects.rs
+index a7492c4..348aca4 100644
+--- a/src/ctf_loader/objects.rs
++++ b/src/ctf_loader/objects.rs
+@@ -89,6 +89,8 @@ pub struct ObjectInfo {
+     pub flags: u16,
+     pub ink_effect: u32,
+     pub ink_effect_param: u32,
++    /// Optional custom shader from ObjectShaders2 (0x2255).
++    pub shader: Option<super::shaders::ShaderRef>,
+     /// Raw type-specific property block.
+     pub properties: Option<Blob>,
+     /// Decoded properties (shape, backdrop image, animations, ...).
+@@ -147,6 +149,7 @@ pub fn parse_frame_items(
+             flags: 0,
+             ink_effect: 0,
+             ink_effect_param: 0,
++            shader: None,
+             properties: None,
+             props: ObjectProperties::None,
+         };
+@@ -228,6 +231,7 @@ pub fn parse_split_objects(
+             flags,
+             ink_effect,
+             ink_effect_param,
++            shader: None,
+             properties: None,
+             props: ObjectProperties::None,
+         };
+diff --git a/src/ctf_loader/shaders.rs b/src/ctf_loader/shaders.rs
+new file mode 100644
+index 0000000..e1c1e57
+--- /dev/null
++++ b/src/ctf_loader/shaders.rs
+@@ -0,0 +1,197 @@
++//! Fusion 2.5+ custom shader definitions (`0x2243` Shaders), object shader assignments
++//! (`0x2255` ObjectShaders2), layer effects (`0x3345` FrameLayerEffects), and frame effects
++//! (`0x3349` FrameEffects).
++
++use super::reader::{Blob, ByteReader};
++
++/// One custom shader compiled into the application (`0x2243` Shaders chunk).
++#[derive(Debug, Clone)]
++pub struct ShaderDef {
++    pub name: String,
++    /// True if the shader samples the background texture (`bkd` / `bg` : register(s1)).
++    pub bg_tex: bool,
++    /// Parameter schema: (name, kind: 0 = int, 1 = float, 2 = color, 3 = int_float).
++    pub params: Vec<(String, u8)>,
++}
++
++/// A shader attached to an object, layer, or frame, with its initial raw u32 parameter values.
++#[derive(Debug, Clone)]
++pub struct ShaderRef {
++    pub shader_idx: usize,
++    pub params: Vec<u32>,
++}
++
++/// Effect attached to a frame layer (`0x3345`) or the whole frame (`0x3349`).
++#[derive(Debug, Clone)]
++pub struct LayerEffect {
++    pub ink_effect: u32,
++    pub ink_param: u32,
++    pub shader: Option<ShaderRef>,
++}
++
++impl LayerEffect {
++    pub fn effect_id(&self) -> u16 {
++        (self.ink_effect & 0x0FFF) as u16
++    }
++}
++
++fn read_ascii_cstr(b: &[u8], off: usize) -> String {
++    if off >= b.len() {
++        return String::new();
++    }
++    let end = b[off..].iter().position(|&c| c == 0).map_or(b.len(), |p| off + p);
++    String::from_utf8_lossy(&b[off..end]).into_owned()
++}
++
++/// Parse chunk `0x2243` (`Shaders`).
++pub fn parse_shaders(body: &Blob) -> Vec<ShaderDef> {
++    let raw = &body[..];
++    let mut r = ByteReader::new(raw);
++    let Ok(count) = r.read_u32() else {
++        return Vec::new();
++    };
++    let mut offsets = Vec::with_capacity(count as usize);
++    for _ in 0..count {
++        let Ok(off) = r.read_u32() else { return Vec::new() };
++        offsets.push(off as usize);
++    }
++    let mut out = Vec::with_capacity(offsets.len());
++    for off in offsets {
++        if off + 16 > raw.len() {
++            continue;
++        }
++        let u32_at = |p: usize| -> u32 {
++            u32::from_le_bytes(raw[p..p + 4].try_into().unwrap_or([0; 4]))
++        };
++        let name_off = u32_at(off) as usize;
++        let _data_off = u32_at(off + 4) as usize;
++        let param_off = u32_at(off + 8) as usize;
++        let bg_tex_flags = u32_at(off + 12);
++        let name = read_ascii_cstr(raw, off + name_off);
++        let mut params = Vec::new();
++        if param_off > 0 && off + param_off + 12 <= raw.len() {
++            let p = off + param_off;
++            let pcount = u32_at(p) as usize;
++            let types_off = u32_at(p + 4) as usize;
++            let names_off = u32_at(p + 8) as usize;
++            let mut cur = p + names_off;
++            for k in 0..pcount {
++                let kind = raw.get(p + types_off + k).copied().unwrap_or(1);
++                let pname = read_ascii_cstr(raw, cur);
++                cur = cur.saturating_add(pname.len() + 1);
++                params.push((pname, kind));
++            }
++        }
++        out.push(ShaderDef {
++            name,
++            bg_tex: (bg_tex_flags & 1) != 0,
++            params,
++        });
++    }
++    out
++}
++
++/// Parse chunk `0x2255` (`ObjectShaders2`): one entry per object definition in order.
++pub fn parse_object_shaders2(body: &Blob) -> Vec<Option<ShaderRef>> {
++    let raw = &body[..];
++    let mut r = ByteReader::new(raw);
++    let mut out = Vec::new();
++    while r.remaining() >= 4 {
++        let Ok(blen) = r.read_u32() else { break };
++        let blen = blen as usize;
++        if blen == 0 {
++            out.push(None);
++            continue;
++        }
++        if r.remaining() < blen {
++            break;
++        }
++        let start = r.pos();
++        let entry = if blen >= 8 {
++            let sh_idx = r.read_u32().unwrap_or(u32::MAX);
++            let pcnt = r.read_u32().unwrap_or(0) as usize;
++            let mut params = Vec::with_capacity(pcnt);
++            for _ in 0..pcnt {
++                if r.pos() + 4 <= start + blen {
++                    params.push(r.read_u32().unwrap_or(0));
++                }
++            }
++            if sh_idx != u32::MAX {
++                Some(ShaderRef { shader_idx: sh_idx as usize, params })
++            } else {
++                None
++            }
++        } else {
++            None
++        };
++        let _ = r.seek(start + blen);
++        out.push(entry);
++    }
++    out
++}
++
++/// Parse chunk `0x3345` (`FrameLayerEffects`): one 20-byte header per layer followed by param data.
++pub fn parse_frame_layer_effects(body: &Blob, layer_count: usize) -> Vec<Option<LayerEffect>> {
++    let raw = &body[..];
++    let u32_at = |p: usize| -> u32 {
++        raw.get(p..p + 4)
++            .map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
++    };
++    let mut out = Vec::with_capacity(layer_count);
++    for l in 0..layer_count {
++        let off = l * 20;
++        if off + 20 > raw.len() {
++            out.push(None);
++            continue;
++        }
++        let ink_effect = u32_at(off);
++        let ink_param = u32_at(off + 4);
++        let shader_idx = u32_at(off + 8);
++        let pcnt = u32_at(off + 12) as usize;
++        let poff = u32_at(off + 16) as usize;
++        if ink_effect == 0 {
++            out.push(None);
++            continue;
++        }
++        let shader = if (ink_effect & 0x0FFF) == 13 && shader_idx != u32::MAX {
++            let mut params = Vec::with_capacity(pcnt);
++            for k in 0..pcnt {
++                params.push(u32_at(poff + k * 4));
++            }
++            Some(ShaderRef { shader_idx: shader_idx as usize, params })
++        } else {
++            None
++        };
++        out.push(Some(LayerEffect { ink_effect, ink_param, shader }));
++    }
++    out
++}
++
++/// Parse chunk `0x3349` (`FrameEffects`): effect applied to the entire frame.
++pub fn parse_frame_effect(body: &Blob) -> Option<LayerEffect> {
++    let raw = &body[..];
++    if raw.len() < 16 {
++        return None;
++    }
++    let u32_at = |p: usize| -> u32 {
++        raw.get(p..p + 4)
++            .map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
++    };
++    let ink_effect = u32_at(0);
++    let ink_param = u32_at(4);
++    let shader_idx = u32_at(8);
++    let pcnt = u32_at(12) as usize;
++    if ink_effect == 0 {
++        return None;
++    }
++    let shader = if (ink_effect & 0x0FFF) == 13 && shader_idx != u32::MAX {
++        let mut params = Vec::with_capacity(pcnt);
++        for k in 0..pcnt {
++            params.push(u32_at(16 + k * 4));
++        }
++        Some(ShaderRef { shader_idx: shader_idx as usize, params })
++    } else {
++        None
++    };
++    Some(LayerEffect { ink_effect, ink_param, shader })
++}
+diff --git a/src/render/gamepad.rs b/src/render/gamepad.rs
+index bafc5d3..4905f23 100644
+--- a/src/render/gamepad.rs
++++ b/src/render/gamepad.rs
+@@ -233,6 +233,16 @@ impl Gamepad {
+             .map_or(Action::None, |(_, a)| *a)
+     }
+ 
++    /// Poll the raw controller state without injecting keyboard/mouse events.
++    pub fn poll_raw(&mut self) -> Option<PadState> {
++        let p = self.reader.as_mut().and_then(|r| r.poll());
++        self.connected = p.is_some();
++        if p.is_none() {
++            self.cursor = None;
++        }
++        p
++    }
++
+     /// Add the gamepad's input to `input` for frame `frame`. `view` is the game view size;
+     /// `to_view` maps a window position into it and `scroll` is the frame's current scroll.
+     pub fn apply(
+diff --git a/src/render/mod.rs b/src/render/mod.rs
+index 3375e2d..647470d 100644
+--- a/src/render/mod.rs
++++ b/src/render/mod.rs
+@@ -10,6 +10,7 @@ pub mod scene;
+ pub mod gamepad;
+ pub mod pad_source;
+ pub mod settings;
++pub mod shaders;
+ pub mod text;
+ pub mod touch;
+ 
+@@ -82,6 +83,16 @@ pub fn window_conf(g: &GameData, s: &settings::Settings) -> Conf {
+                 icon
+             })
+             .or_else(crate::launcher::window_icon),
++        platform: macroquad::miniquad::conf::Platform {
++            linux_backend: if std::env::var_os("WAYLAND_DISPLAY").is_some() {
++                macroquad::miniquad::conf::LinuxBackend::WaylandWithX11Fallback
++            } else {
++                macroquad::miniquad::conf::LinuxBackend::X11WithWaylandFallback
++            },
++            linux_x11_gl: macroquad::miniquad::conf::LinuxX11Gl::EGLWithGLXFallback,
++            wayland_decorations: macroquad::miniquad::conf::WaylandDecorations::ServerOnly,
++            ..Default::default()
++        },
+         ..Default::default()
+     }
+ }
+@@ -326,6 +337,7 @@ struct Offscreen {
+     size: (u32, u32),
+     main: RenderTarget,
+     snapshot: RenderTarget,
++    layer_rt: RenderTarget,
+     material: Option<Material>,
+     blit: Option<Material>,
+     /// Bicubic upscaling for the "enhanced" filter.
+@@ -398,6 +410,7 @@ impl Offscreen {
+             size: (w, h),
+             main,
+             snapshot: make(),
++            layer_rt: make(),
+             material,
+             blit,
+         }
+@@ -966,6 +979,7 @@ struct Viewer {
+     rt: Runtime,
+     textures: Textures,
+     inks: InkMaterials,
++    custom_shaders: shaders::CustomShaders,
+     fonts: text::Fonts,
+     audio: audio_out::AudioOut,
+     offscreen: Option<Offscreen>,
+@@ -1232,7 +1246,49 @@ impl Viewer {
+         let view = self.view_size();
+         let scroll = self.current_scroll();
+         let frame = self.rt.frame_index;
+-        self.pad.apply(&mut self.input, frame, view, |p| (p - origin) / (size / view), scroll);
++        let uses_xbox = self
++            .rt
++            .game
++            .extensions
++            .iter()
++            .any(|e| e.name.eq_ignore_ascii_case("xboxgamepad"));
++        if uses_xbox {
++            if let Some(p) = self.pad.poll_raw() {
++                use gilrs::Button;
++                if std::env::var_os("KLIKCORE_HOTKEY_EXIT").is_some()
++                    && p.pressed(Button::Select)
++                    && p.pressed(Button::Start)
++                {
++                    self.rt.finished = true;
++                }
++                let mut st = self.rt.ext_shared.xbox_pad.borrow_mut();
++                st.connected = true;
++                st.a = p.pressed(Button::South);
++                st.b = p.pressed(Button::East);
++                st.x = p.pressed(Button::West);
++                st.y = p.pressed(Button::North);
++                st.lb = p.pressed(Button::LeftTrigger);
++                st.rb = p.pressed(Button::RightTrigger);
++                st.lstick = p.pressed(Button::LeftThumb);
++                st.rstick = p.pressed(Button::RightThumb);
++                st.start = p.pressed(Button::Start);
++                st.back = p.pressed(Button::Select);
++                st.dpad_up = p.pressed(Button::DPadUp);
++                st.dpad_down = p.pressed(Button::DPadDown);
++                st.dpad_left = p.pressed(Button::DPadLeft);
++                st.dpad_right = p.pressed(Button::DPadRight);
++                st.lx = (p.left.x * 100.0).clamp(-100.0, 100.0).round() as i32;
++                st.ly = (-p.left.y * 100.0).clamp(-100.0, 100.0).round() as i32;
++                st.rx = (p.right.x * 100.0).clamp(-100.0, 100.0).round() as i32;
++                st.ry = (-p.right.y * 100.0).clamp(-100.0, 100.0).round() as i32;
++                st.lt = (p.triggers.0 * 100.0).clamp(0.0, 100.0).round() as i32;
++                st.rt = (p.triggers.1 * 100.0).clamp(0.0, 100.0).round() as i32;
++            } else {
++                *self.rt.ext_shared.xbox_pad.borrow_mut() = Default::default();
++            }
++        } else {
++            self.pad.apply(&mut self.input, frame, view, |p| (p - origin) / (size / view), scroll);
++        }
+     }
+ 
+     /// Debug keys. Function keys and Ctrl combinations are reserved for the viewer;
+@@ -1566,15 +1622,18 @@ impl Viewer {
+                 eprintln!("scene: layer {} at {:.0},{:.0} {} ink {} tint {:?}{} \"{}\"", i.layer, i.x, i.y, what, i.ink_effect, i.tint, if i.visible { "" } else { " hidden" }, i.label);
+             }
+         }
+-        // Distortion effects need what's behind them as a texture: draw the game view
+-        // into an off-screen target at native resolution, then scale it to the window.
++        // Distortion effects and custom Fusion 2.5+ shaders need an off-screen target at
++        // native resolution so background-reading shaders and layer/frame shaders work.
+         let has_effect = scene
+             .iter()
+             .any(|i| matches!(i.visual, Visual::Effect { .. }) && (i.visible || self.show_hidden));
++        let has_custom_shaders = !self.rt.game.shaders.is_empty()
++            || self.rt.frame().effect.is_some()
++            || self.rt.frame().layers.iter().any(|l| l.effect.is_some());
+         let scaled = (present_size - view).abs().max_element() > 0.5;
+         let stretched = self.settings.scaling == settings::Scaling::Stretch;
+         let use_offscreen = !self.fit
+-            && (has_effect || stretched || (scaled && self.settings.filter != settings::Filter::Sharp));
++            && (has_effect || has_custom_shaders || stretched || (scaled && self.settings.filter != settings::Filter::Sharp));
+         // With a high-resolution pack the off-screen image is window-sized (one scale for
+         // both axes; stretching is left to the final blit), so the pack's detail survives.
+         let hi_res = use_offscreen && self.pack_scale > 1.01 && screen_scale > 1.0;
+@@ -1627,62 +1686,116 @@ impl Viewer {
+             })
+             .collect();
+ 
+-        for item in &scene {
+-            let li = item.layer.min(layer_count - 1);
+-            let (layer_visible, coef) = layer_info[li];
+-            // While the game runs, partially scrolling layers have already moved their
+-            // objects with the camera (see Runtime::center_display); the static viewer
+-            // applies the layer's coefficient instead.
+-            // While the game runs, objects that don't follow the frame and partially
+-            // scrolling layers have already moved with the camera (Runtime::center_display);
+-            // the static viewer applies the layer's coefficient instead.
+-            let coef = if self.running {
+-                Vec2::ONE
+-            } else if item.fixed {
+-                Vec2::ZERO
+-            } else {
+-                coef
+-            };
++        let mut cursor = 0usize;
++        for li in 0..layer_count {
++            let start = cursor;
++            while cursor < scene.len() && scene[cursor].layer.min(layer_count - 1) == li {
++                cursor += 1;
++            }
++            let slice = &scene[start..cursor];
++            let (layer_visible, layer_coef) = layer_info[li];
+             if self.layer_off.get(li).copied().unwrap_or(false)
+                 || (!layer_visible && !self.show_hidden)
+             {
+                 continue;
+             }
++            let layer_shader = self.rt.layer_shader(li);
++            let layer_ink = self.rt.layer_ink_effect(li);
++            let use_layer_rt = use_offscreen
++                && (layer_shader.is_some() || (layer_ink != 0 && layer_ink != 13))
++                && slice.iter().any(|it| it.visible || self.show_hidden);
++
+             let mut fx = self.rt.layer_fx(li);
+             for c in 0..3 {
+                 fx.rgb[c] = (fx.rgb[c] as u16 * self.rt.frame_tint[c] as u16 / 255) as u8;
+             }
+-            let xf = Xform {
+-                origin,
+-                scroll: scroll * coef - vec2(fx.offset[0], fx.offset[1]),
+-                scale,
+-            };
+-            let shown = item.visible || self.show_hidden;
+-            if shown {
+-                // A layer's opacity and tint (Layer object) multiply into its objects'.
+-                if fx.alpha != 255 || fx.rgb != [255; 3] {
+-                    let mut tinted = item.clone();
+-                    for c in 0..3 {
+-                        tinted.tint[c] = (tinted.tint[c] as u16 * fx.rgb[c] as u16 / 255) as u8;
+-                    }
+-                    tinted.tint[3] = (tinted.tint[3] as u16 * fx.alpha as u16 / 255) as u8;
+-                    self.draw_item(&tinted, xf, view);
++
++            if use_layer_rt {
++                let off = self.offscreen.as_ref().expect("created");
++                set_camera(&off.camera(&off.layer_rt));
++                clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
++            }
++
++            for item in slice {
++                let coef = if self.running {
++                    Vec2::ONE
++                } else if item.fixed {
++                    Vec2::ZERO
+                 } else {
+-                    self.draw_item(item, xf, view);
++                    layer_coef
++                };
++                let xf = Xform {
++                    origin,
++                    scroll: scroll * coef - vec2(fx.offset[0], fx.offset[1]),
++                    scale,
++                };
++                let shown = item.visible || self.show_hidden;
++                if shown {
++                    if !use_layer_rt && (fx.alpha != 255 || fx.rgb != [255; 3]) {
++                        let mut tinted = item.clone();
++                        for c in 0..3 {
++                            tinted.tint[c] = (tinted.tint[c] as u16 * fx.rgb[c] as u16 / 255) as u8;
++                        }
++                        tinted.tint[3] = (tinted.tint[3] as u16 * fx.alpha as u16 / 255) as u8;
++                        self.draw_item(&tinted, xf, view, use_layer_rt);
++                    } else {
++                        self.draw_item(item, xf, view, use_layer_rt);
++                    }
++                }
++                if self.debug_boxes {
++                    self.draw_debug_box(item, xf);
+                 }
+             }
+-            if self.debug_boxes {
+-                self.draw_debug_box(item, xf);
++
++            if use_layer_rt {
++                let off = self.offscreen.as_ref().expect("created");
++                let (tw, th) = (off.size.0 as f32, off.size.1 as f32);
++                set_camera(&off.camera(&off.main));
++                let layer_tint = rgba([fx.rgb[0], fx.rgb[1], fx.rgb[2], fx.alpha]);
++                let bound = if let Some(sh) = &layer_shader {
++                    self.custom_shaders.bind(sh, None, off.size, None)
++                } else if let Some(m) = self.inks.for_effect(layer_ink) {
++                    gl_use_material(m);
++                    true
++                } else {
++                    false
++                };
++                let params = DrawTextureParams {
++                    dest_size: Some(vec2(tw, th)),
++                    flip_y: OFFSCREEN_FLIP_Y,
++                    ..Default::default()
++                };
++                draw_texture_ex(&off.layer_rt.texture, 0.0, 0.0, layer_tint, params);
++                if bound {
++                    gl_use_default_material();
++                }
+             }
+         }
+ 
+         if use_offscreen {
+             set_default_camera();
+             let off = self.offscreen.as_ref().expect("created");
+-            // Already at window resolution: a plain smooth blit (the upscaling filters are
+-            // for enlarging the game's own resolution).
+-            let filter = if hi_res { settings::Filter::Smooth } else { self.settings.filter };
+-            off.present(&off.main, screen_origin, present_size, filter);
++            let frame_sh = self.rt.frame_shader();
++            if let Some(sh) = frame_sh.as_ref().filter(|s| s.name.eq_ignore_ascii_case("crt.fx")) {
++                if self.custom_shaders.bind_crt(sh, off.size) {
++                    off.main.texture.set_filter(FilterMode::Nearest);
++                    let params = DrawTextureParams {
++                        dest_size: Some(present_size),
++                        flip_y: OFFSCREEN_FLIP_Y,
++                        ..Default::default()
++                    };
++                    draw_texture_ex(&off.main.texture, screen_origin.x, screen_origin.y, WHITE, params);
++                    gl_use_default_material();
++                } else {
++                    let filter = if hi_res { settings::Filter::Smooth } else { self.settings.filter };
++                    off.present(&off.main, screen_origin, present_size, filter);
++                }
++            } else {
++                // Already at window resolution: a plain smooth blit (the upscaling filters are
++                // for enlarging the game's own resolution).
++                let filter = if hi_res { settings::Filter::Smooth } else { self.settings.filter };
++                off.present(&off.main, screen_origin, present_size, filter);
++            }
+         }
+         let (origin, scale) = (screen_origin, screen_scale);
+ 
+@@ -1768,7 +1881,7 @@ impl Viewer {
+         }
+     }
+ 
+-    fn draw_item(&mut self, item: &SceneItem, xf: Xform, view: Vec2) {
++    fn draw_item(&mut self, item: &SceneItem, xf: Xform, view: Vec2, active_layer_rt: bool) {
+         let b = self.item_bounds(item);
+         // Cull against the visible part of the world for this layer.
+         let visible_world = Rect::new(xf.scroll.x, xf.scroll.y, view.x, view.y);
+@@ -1813,6 +1926,39 @@ impl Viewer {
+                         }
+                         _ => {}
+                     }
++                    if let Some(sh) = &item.shader {
++                        if shaders::needs_bkd_snapshot(sh) {
++                            if let Some(off) = &self.offscreen {
++                                let (tw, th) = (off.size.0 as f32, off.size.1 as f32);
++                                let target = if active_layer_rt { &off.layer_rt } else { &off.main };
++                                set_camera(&off.camera(&off.snapshot));
++                                off.blit(target, 0.0, 0.0, vec2(tw, th));
++                                set_camera(&off.camera(target));
++                                let bound = self.custom_shaders.bind(
++                                    sh,
++                                    Some(&off.snapshot.texture),
++                                    off.size,
++                                    Some(Rect::new(p.x, p.y, size.x, size.y)),
++                                );
++                                draw_texture_ex(&sp.tex, p.x, p.y, rgba(item.tint), params);
++                                if bound {
++                                    gl_use_default_material();
++                                }
++                                return;
++                            }
++                        } else {
++                            let fb = self
++                                .offscreen
++                                .as_ref()
++                                .map_or((view.x as u32, view.y as u32), |o| o.size);
++                            let bound = self.custom_shaders.bind(sh, None, fb, None);
++                            draw_texture_ex(&sp.tex, p.x, p.y, rgba(item.tint), params);
++                            if bound {
++                                gl_use_default_material();
++                            }
++                            return;
++                        }
++                    }
+                     let material = self.inks.for_effect(item.ink_effect);
+                     if let Some(m) = material {
+                         gl_use_material(m);
+@@ -1900,8 +2046,10 @@ impl Viewer {
+                 } else {
+                     face.as_deref().and_then(|n| self.fonts.installed(n)).or(f)
+                 };
+-                // Japanese / Chinese / Korean text in a font without those characters.
+-                let f = if text::has_cjk(text) { self.fonts.cjk().or(f) } else { f };
++                // Japanese / Chinese / Korean text in a font without those characters
++                // (keep an embedded font such as Silver.ttf which carries its own CJK glyphs).
++                let is_embedded = face.as_deref().is_some_and(text::has_embedded);
++                let f = if text::has_cjk(text) && !is_embedded { self.fonts.cjk().or(f) } else { f };
+                 let px = size_override.unwrap_or(px);
+                 let mut c = rgba(*color);
+                 c.a = item.tint[3] as f32 / 255.0;
+@@ -1963,9 +2111,10 @@ impl Viewer {
+                 };
+                 // Snapshot what has been drawn so far, then redraw this region distorted.
+                 let (tw, th) = (off.size.0 as f32, off.size.1 as f32);
++                let target = if active_layer_rt { &off.layer_rt } else { &off.main };
+                 set_camera(&off.camera(&off.snapshot));
+-                off.blit(&off.main, 0.0, 0.0, vec2(tw, th));
+-                set_camera(&off.camera(&off.main));
++                off.blit(target, 0.0, 0.0, vec2(tw, th));
++                set_camera(&off.camera(target));
+                 let src = Rect::new(p.x, p.y, size.x, size.y);
+                 let flip = OFFSCREEN_FLIP_Y;
+                 let (v0, v1) = if flip {
+@@ -2217,6 +2366,7 @@ pub async fn run(game: GameData, opts: ViewerOptions) {
+         rt,
+         textures: Textures::default(),
+         inks: InkMaterials::new(),
++        custom_shaders: shaders::CustomShaders::new(),
+         fonts: text::Fonts::default(),
+         audio: audio_out::AudioOut::new(!opts.mute && opts.screenshot.is_none()),
+         offscreen: None,
+diff --git a/src/render/pad_source.rs b/src/render/pad_source.rs
+index 6a6e1d6..3d1639b 100644
+--- a/src/render/pad_source.rs
++++ b/src/render/pad_source.rs
+@@ -19,6 +19,8 @@ pub struct PadState {
+     pub buttons: HashSet<Button>,
+     pub left: Vec2,
+     pub right: Vec2,
++    /// Analog triggers (LT, RT) in 0.0..=1.0.
++    pub triggers: (f32, f32),
+ }
+ 
+ impl PadState {
+@@ -55,22 +57,37 @@ impl PadReader {
+         let g = self.gilrs.as_mut()?;
+         while g.next_event().is_some() {}
+         let pads: Vec<_> = g.gamepads().filter(|(_, p)| p.is_connected()).collect();
++        if pads.is_empty() {
++            return None;
++        }
+         let virtual_pad = |name: &str| {
+             let n = name.to_ascii_lowercase();
+             n.contains("steam") && n.contains("virtual")
+         };
+-        let (_, p) = pads
++        let steam = pads
+             .iter()
+-            .find(|(_, p)| virtual_pad(p.name()) || virtual_pad(p.os_name()))
+-            .or(pads.first())?;
+-        let mut s = PadState {
+-            left: vec2(p.value(Axis::LeftStickX), p.value(Axis::LeftStickY)),
+-            right: vec2(p.value(Axis::RightStickX), p.value(Axis::RightStickY)),
+-            ..Default::default()
++            .find(|(_, p)| virtual_pad(p.name()) || virtual_pad(p.os_name()));
++        let active: Vec<_> = match steam {
++            Some(sp) => vec![*sp],
++            None => pads,
+         };
+-        for b in ALL_BUTTONS {
+-            if p.is_pressed(b) {
+-                s.buttons.insert(b);
++        let mut s = PadState::default();
++        let pick_axis = |cur: f32, next: f32| if next.abs() > cur.abs() { next } else { cur };
++        for (_, p) in active {
++            let trig = |b: Button| -> f32 {
++                let v = p.button_data(b).map_or(0.0, |d| d.value()).clamp(0.0, 1.0);
++                if v > 0.01 { v } else if p.is_pressed(b) { 1.0 } else { 0.0 }
++            };
++            s.left.x = pick_axis(s.left.x, p.value(Axis::LeftStickX));
++            s.left.y = pick_axis(s.left.y, p.value(Axis::LeftStickY));
++            s.right.x = pick_axis(s.right.x, p.value(Axis::RightStickX));
++            s.right.y = pick_axis(s.right.y, p.value(Axis::RightStickY));
++            s.triggers.0 = s.triggers.0.max(trig(Button::LeftTrigger2));
++            s.triggers.1 = s.triggers.1.max(trig(Button::RightTrigger2));
++            for b in ALL_BUTTONS {
++                if p.is_pressed(b) {
++                    s.buttons.insert(b);
++                }
+             }
+         }
+         Some(s)
+diff --git a/src/render/scene.rs b/src/render/scene.rs
+index 8392d43..c3fedee 100644
+--- a/src/render/scene.rs
++++ b/src/render/scene.rs
+@@ -83,6 +83,31 @@ impl EffectParams {
+     }
+ }
+ 
++/// Resolved custom HLSL shader attached to an item, layer, or frame.
++#[derive(Debug, Clone)]
++pub struct SceneShader {
++    pub name: String,
++    pub bg_tex: bool,
++    /// Resolved parameters: (name, float value, rgba color [0..1]).
++    pub params: Vec<(String, f32, [f32; 4])>,
++}
++
++impl SceneShader {
++    pub fn float(&self, name: &str, default: f32) -> f32 {
++        self.params
++            .iter()
++            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
++            .map_or(default, |(_, f, _)| *f)
++    }
++
++    pub fn color(&self, name: &str, default: [f32; 4]) -> [f32; 4] {
++        self.params
++            .iter()
++            .find(|(n, _, _)| n.eq_ignore_ascii_case(name))
++            .map_or(default, |(_, _, c)| *c)
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct SceneItem {
+     pub layer: usize,
+@@ -92,6 +117,8 @@ pub struct SceneItem {
+     /// Multiplied into the image: RGB tint + opacity (0..=255).
+     pub tint: [u8; 4],
+     pub ink_effect: u16,
++    /// Custom HLSL shader (when ink_effect == 13 and assigned in ObjectShaders2).
++    pub shader: Option<SceneShader>,
+     pub visible: bool,
+     /// Backdrop-type objects sit behind sprites within their layer.
+     pub background: bool,
+diff --git a/src/render/shaders.rs b/src/render/shaders.rs
+new file mode 100644
+index 0000000..9258475
+--- /dev/null
++++ b/src/render/shaders.rs
+@@ -0,0 +1,733 @@
++//! Custom GLSL ES 1.00 ports of Fusion 2.5+ HLSL shaders (Afterdream's 15 `.fx` shaders).
++//!
++//! Hardware-blendable shaders (`LinearDodge`, `LinearDodgeAlpha`, `screen_alpha`) run directly
++//! with OpenGL blend equations (ZERO FBO snapshot switches!). True background-reading shaders
++//! (`ColorBurn`, `ColorDodge`, `color_dodge_alpha`, `saturation_mask`, `blur_mask`, `Lens`)
++//! sample `bkd` at `bkd_uv = clip_pos.xy * 0.5 + 0.5`.
++
++use super::scene::SceneShader;
++use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
++use macroquad::prelude::*;
++
++const SPRITE_VS: &str = r#"#version 100
++precision highp float;
++attribute vec3 position;
++attribute vec2 texcoord;
++attribute vec4 color0;
++varying vec2 uv;
++varying vec4 color;
++uniform mat4 Model;
++uniform mat4 Projection;
++void main() {
++    gl_Position = Projection * Model * vec4(position, 1.0);
++    color = color0 / 255.0;
++    uv = texcoord;
++}"#;
++
++const BG_VS: &str = r#"#version 100
++precision highp float;
++attribute vec3 position;
++attribute vec2 texcoord;
++attribute vec4 color0;
++varying vec2 uv;
++varying vec2 bkd_uv;
++varying vec4 color;
++uniform mat4 Model;
++uniform mat4 Projection;
++void main() {
++    vec4 pos = Projection * Model * vec4(position, 1.0);
++    gl_Position = pos;
++    color = color0 / 255.0;
++    uv = texcoord;
++    bkd_uv = pos.xy * 0.5 + 0.5;
++}"#;
++
++// #0 LinearDodgeAlpha.fx -> pure hardware additive blend (One, One), NO snapshot needed!
++const LINEAR_DODGE_ALPHA_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform float fBlend;
++void main() {
++    vec4 img = texture2D(Texture, uv);
++    vec3 L = img.rgb * color.rgb * img.a * fBlend * color.a;
++    gl_FragColor = vec4(clamp(L, 0.0, 1.0), 1.0);
++}"#;
++
++// #1 ColorBurn.fx (bg_tex)
++const COLOR_BURN_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec2 bkd_uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform sampler2D bkd;
++void main() {
++    vec4 img = texture2D(Texture, uv);
++    vec4 B = texture2D(bkd, bkd_uv);
++    vec3 L = img.rgb * color.rgb;
++    vec3 safe_L = max(L, vec3(0.0001));
++    vec3 burned = clamp(1.0 - ((1.0 - B.rgb) / safe_L), 0.0, 1.0);
++    vec3 O = mix(vec3(0.0), burned, step(vec3(0.0001), L));
++    gl_FragColor = vec4(mix(B.rgb, O, img.a * color.a), 1.0);
++}"#;
++
++// #2 ColorDodge.fx (bg_tex)
++const COLOR_DODGE_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec2 bkd_uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform sampler2D bkd;
++void main() {
++    vec4 img = texture2D(Texture, uv);
++    vec4 B = texture2D(bkd, bkd_uv);
++    vec3 L = img.rgb * color.rgb;
++    vec3 dodged = clamp(B.rgb / max(1.0 - L, vec3(0.0001)), 0.0, 1.0);
++    vec3 O = mix(dodged, vec3(1.0), step(vec3(0.9999), L));
++    gl_FragColor = vec4(mix(B.rgb, O, img.a * color.a), 1.0);
++}"#;
++
++// #3 LinearDodge.fx -> pure hardware additive blend (One, One), NO snapshot needed!
++const LINEAR_DODGE_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++void main() {
++    vec4 img = texture2D(Texture, uv);
++    vec3 L = img.rgb * color.rgb * img.a * color.a;
++    gl_FragColor = vec4(clamp(L, 0.0, 1.0), 1.0);
++}"#;
++
++// #4 saturation_mask.fx (bg_tex, fBlend)
++const SATURATION_MASK_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec2 bkd_uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform sampler2D bkd;
++uniform float fBlend;
++void main() {
++    vec4 img = texture2D(Texture, uv);
++    vec4 B = texture2D(bkd, bkd_uv);
++    vec3 src = img.rgb * color.rgb * fBlend;
++    float grey = dot(B.rgb, vec3(0.3, 0.59, 0.11));
++    float amt = (src.r + src.g + src.b) / 3.0;
++    vec3 O = clamp(mix(vec3(grey), B.rgb, amt), 0.0, 1.0);
++    gl_FragColor = vec4(mix(B.rgb, O, img.a * color.a), 1.0);
++}"#;
++
++// #5 color_dodge_alpha.fx (bg_tex, fBlend)
++const COLOR_DODGE_ALPHA_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec2 bkd_uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform sampler2D bkd;
++uniform float fBlend;
++void main() {
++    vec4 img = texture2D(Texture, uv);
++    vec4 B = texture2D(bkd, bkd_uv);
++    vec3 L = clamp(img.rgb * color.rgb * img.a * fBlend, 0.0, 1.0);
++    vec3 dodged = clamp(B.rgb / max(1.0 - L, vec3(0.0001)), 0.0, 1.0);
++    vec3 O = mix(dodged, vec3(1.0), step(vec3(0.9999), L));
++    gl_FragColor = vec4(mix(B.rgb, O, color.a), 1.0);
++}"#;
++
++// #6 screen_alpha.fx -> pure hardware screen blend (One, OneMinusSrcColor):
++//   Src * 1 + Dst * (1 - Src) = 1 - (1 - Dst) * (1 - Src), NO snapshot needed!
++const SCREEN_ALPHA_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform float fBlend;
++void main() {
++    vec4 img = texture2D(Texture, uv);
++    vec3 L = clamp(img.rgb * color.rgb * img.a * fBlend * color.a, 0.0, 1.0);
++    gl_FragColor = vec4(L, 1.0);
++}"#;
++
++// #7 CharacterColorsNovel.fx (sprite-only)
++const CHARACTER_COLORS_NOVEL_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform vec4 fR;
++uniform vec4 fG;
++uniform vec4 fB;
++uniform vec4 fY;
++uniform vec4 fC;
++uniform vec4 fP;
++uniform float fCoeff;
++void main() {
++    vec4 c = texture2D(Texture, uv);
++    if ((fR.r > 0.0 || fR.g > 0.0 || fR.b > 0.0) && c.r > 0.0 && c.g < fCoeff && c.b < fCoeff) {
++        c.rgb = c.r * fR.rgb;
++    } else if ((fG.r > 0.0 || fG.g > 0.0 || fG.b > 0.0) && c.g > 0.0 && c.r < fCoeff && c.b < fCoeff) {
++        c.rgb = c.g * fG.rgb;
++    } else if ((fB.r > 0.0 || fB.g > 0.0 || fB.b > 0.0) && c.b > 0.0 && c.r < fCoeff && c.g < fCoeff) {
++        c.rgb = c.b * fB.rgb;
++    } else if ((fY.r > 0.0 || fY.g > 0.0 || fY.b > 0.0) && c.r > c.g - fCoeff && c.r < c.g + fCoeff && c.b < fCoeff) {
++        c.rgb = c.r * fY.rgb;
++    } else if ((fC.r > 0.0 || fC.g > 0.0 || fC.b > 0.0) && c.g > c.b - fCoeff && c.g < c.b + fCoeff && c.r < fCoeff) {
++        c.rgb = c.g * fC.rgb;
++    } else if ((fP.r > 0.0 || fP.g > 0.0 || fP.b > 0.0) && c.r > c.b - fCoeff && c.r < c.b + fCoeff && c.g < fCoeff) {
++        c.rgb = c.r * fP.rgb;
++    }
++    gl_FragColor = vec4(c.rgb * color.rgb, c.a * color.a);
++}"#;
++
++// #8 blur_mask.fx (bg_tex, fX, fY, fA, pixel_size)
++const BLUR_MASK_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec2 bkd_uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform sampler2D bkd;
++uniform vec4 blur_params; // (fX, fY, fA, 0)
++uniform vec2 pixel_size;  // (1/w, 1/h)
++void main() {
++    vec4 orig = texture2D(bkd, bkd_uv);
++    vec4 fore = texture2D(Texture, uv);
++    vec2 step_uv = blur_params.xy * pixel_size;
++    vec4 back = orig;
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2(-0.326212, -0.405805), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2(-0.840144, -0.073580), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2(-0.695914,  0.457137), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2(-0.203345,  0.620716), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2( 0.962340, -0.194983), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2( 0.473434, -0.480026), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2( 0.519456,  0.767022), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2( 0.185461, -0.893124), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2( 0.507431,  0.064425), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2( 0.896420,  0.412458), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2(-0.321940, -0.932615), 0.0, 1.0));
++    back += texture2D(bkd, clamp(bkd_uv + step_uv * vec2(-0.791559, -0.597705), 0.0, 1.0));
++    back /= 13.0;
++    back += (orig - back) * (1.0 - fore.a);
++    back.rgb += (fore.rgb * color.rgb - back.rgb) * fore.a * blur_params.z;
++    gl_FragColor = vec4(mix(orig.rgb, back.rgb, color.a), 1.0);
++}"#;
++
++// #9 BrightnessContrast.fx (sprite-only)
++const BRIGHTNESS_CONTRAST_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform vec2 bc_params; // (fBrightness, fContrast)
++void main() {
++    vec4 c = texture2D(Texture, uv);
++    c.rgb = clamp(c.rgb * bc_params.y + (bc_params.x / 256.0) * c.a, 0.0, 1.0);
++    gl_FragColor = vec4(c.rgb * color.rgb, c.a * color.a);
++}"#;
++
++// #10 Lens.fx (bg_tex, fCoeff, fBase, rect_uv)
++const LENS_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec2 bkd_uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform sampler2D bkd;
++uniform vec4 rect_uv;   // (x0, y0, x1, y1) of this object in bkd UV space
++uniform vec2 lens_params; // (fCoeff, fBase)
++void main() {
++    vec4 img = texture2D(Texture, uv);
++    vec2 size = max(rect_uv.zw - rect_uv.xy, vec2(0.0001));
++    vec2 local = (bkd_uv - rect_uv.xy) / size;
++    float h = max(lens_params.y + img.r * lens_params.x, 0.01);
++    vec2 dist_local = (local + (h - 1.0) * 0.5) / h;
++    vec2 sample_uv = clamp(rect_uv.xy + dist_local * size, 0.0, 1.0);
++    vec4 B = texture2D(bkd, bkd_uv);
++    vec4 O = texture2D(bkd, sample_uv);
++    gl_FragColor = vec4(mix(B.rgb, O.rgb, img.a * color.a), 1.0);
++}"#;
++
++// #11 CS_Glow.fx (sprite-only)
++const CS_GLOW_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform vec4 glow_color;
++uniform vec2 glow_params; // (fGlowPower, fContrast)
++void main() {
++    vec4 c = texture2D(Texture, uv);
++    vec4 old_c = c;
++    float con = -glow_params.y;
++    c.rgb = c.rgb * (1.0 - con) + (1.0 - c.rgb) * con;
++    float gp = glow_params.x;
++    if (c.a < 1.0 && gp > 0.0) {
++        vec4 sum = c;
++        sum += texture2D(Texture, uv + vec2( 0.0, -gp));
++        sum += texture2D(Texture, uv + vec2( -gp, -gp));
++        sum += texture2D(Texture, uv + vec2( -gp,  0.0));
++        sum += texture2D(Texture, uv + vec2( -gp,  gp));
++        sum += texture2D(Texture, uv + vec2( 0.0,  gp));
++        sum += texture2D(Texture, uv + vec2(  gp,  gp));
++        sum += texture2D(Texture, uv + vec2(  gp,  0.0));
++        sum += texture2D(Texture, uv + vec2(  gp, -gp));
++        c = sum / 9.0;
++        c.a = clamp(c.a + old_c.a, 0.0, 1.0);
++        c.rgb = glow_color.rgb * (1.0 - old_c.a) + old_c.rgb * old_c.a;
++    }
++    gl_FragColor = vec4(c.rgb * color.rgb, c.a * color.a);
++}"#;
++
++// #12 CRT.fx (fast Mali-G52 friendly port of cgwg's CRT shader: radial curvature,
++// crisp scanlines, subtle dot-mask, gamma flicker, and true black 0.0!)
++const CRT_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform vec4 crt_params; // (inputGamma, outputGamma, distortion, phase)
++uniform vec2 tex_size;   // (640.0, 360.0)
++
++void main() {
++    float inputGamma = max(crt_params.x, 0.1);
++    float outputGamma = max(crt_params.y, 0.1);
++    float distortion = crt_params.z;
++
++    vec2 cc = uv - 0.5;
++    float dist = dot(cc, cc) * distortion;
++    vec2 xy = uv + cc * (1.0 + dist) * dist;
++    if (xy.x < 0.0 || xy.x > 1.0 || xy.y < 0.0 || xy.y > 1.0) {
++        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
++        return;
++    }
++
++    // Crisp horizontal interpolation + scanline modulation.
++    vec2 pos = xy * tex_size;
++    vec2 f = fract(pos);
++    vec2 snapped = (floor(pos) + 0.5) / tex_size;
++    vec2 one = 1.0 / tex_size;
++
++    // Slight smooth horizontal filter to emulate CRT phosphor beam softness.
++    float hx = smoothstep(0.0, 1.0, f.x);
++    vec3 c0 = texture2D(Texture, clamp(vec2(snapped.x, snapped.y), 0.0, 1.0)).rgb;
++    vec3 c1 = texture2D(Texture, clamp(vec2(snapped.x + one.x, snapped.y), 0.0, 1.0)).rgb;
++    vec3 col = mix(c0, c1, hx * 0.25);
++
++    // Scanline profile (brighter pixels widen the beam; gentle to match Afterdream's inputGamma=10 CRT).
++    float sy = abs(f.y - 0.5) * 2.0; // 0 at scanline center, 1 at edge
++    float luma = dot(col, vec3(0.3, 0.59, 0.11));
++    float beam = mix(0.84, 0.98, luma);
++    float scan = mix(1.02, beam, sy * sy);
++    vec3 res = col * scan;
++
++    // Subtle green/magenta aperture-grille dot mask (gentle for 1080p OLED).
++    float m = floor(mod(uv.x * tex_size.x, 2.0));
++    vec3 dot_mask = mix(vec3(1.01, 0.96, 1.01), vec3(0.96, 1.01, 0.96), m);
++    res *= dot_mask;
++
++    // Preserve Afterdream's subtle CRT gamma flicker without lifting pure black.
++    float gamma_ratio = inputGamma / max(2.0 * inputGamma - outputGamma, 0.1);
++    if (abs(gamma_ratio - 1.0) > 0.002) {
++        res = vec3(
++            res.r > 0.0 ? pow(res.r, gamma_ratio) : 0.0,
++            res.g > 0.0 ? pow(res.g, gamma_ratio) : 0.0,
++            res.b > 0.0 ? pow(res.b, gamma_ratio) : 0.0
++        );
++    }
++
++    gl_FragColor = vec4(clamp(res, 0.0, 1.0), 1.0);
++}"#;
++
++// #13 PixelOutline_with_alpha.fx (layer shader on text / tutorials / dialogue / disclaimers)
++const PIXEL_OUTLINE_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform vec4 outline_color;
++uniform float fBlend;
++uniform vec2 pixel_size;
++void main() {
++    vec4 src = texture2D(Texture, uv);
++    // layer_rt uses non-separate (SrcAlpha, OneMinusSrcAlpha) over transparent (0,0,0,0),
++    // storing (rgb = C * a, a = a * a). Recover real coverage and un-premultiplied color.
++    float a_real = sqrt(clamp(src.a, 0.0, 1.0));
++    vec3 rgb = (a_real > 0.001) ? clamp(src.rgb / a_real, 0.0, 1.0) : outline_color.rgb;
++    float cov = smoothstep(0.15, 0.55, a_real);
++    rgb = mix(outline_color.rgb, rgb, cov);
++    float a = 0.0;
++    if (a_real > 0.1) {
++        a = fBlend;
++    } else {
++        float nb = 0.0;
++        nb = max(nb, texture2D(Texture, uv + vec2( 1.0,  0.0) * pixel_size).a);
++        nb = max(nb, texture2D(Texture, uv + vec2( 1.0,  1.0) * pixel_size).a);
++        nb = max(nb, texture2D(Texture, uv + vec2( 0.0,  1.0) * pixel_size).a);
++        nb = max(nb, texture2D(Texture, uv + vec2(-1.0,  1.0) * pixel_size).a);
++        nb = max(nb, texture2D(Texture, uv + vec2(-1.0,  0.0) * pixel_size).a);
++        nb = max(nb, texture2D(Texture, uv + vec2(-1.0, -1.0) * pixel_size).a);
++        nb = max(nb, texture2D(Texture, uv + vec2( 0.0, -1.0) * pixel_size).a);
++        nb = max(nb, texture2D(Texture, uv + vec2( 1.0, -1.0) * pixel_size).a);
++        if (nb > 0.01) {
++            a = fBlend;
++        }
++    }
++    gl_FragColor = vec4(rgb * color.rgb, a * color.a);
++}"#;
++
++// #14 AlphaDither.fx (layer shader on `level`, exact 8x8 Bayer matrix)
++const ALPHA_DITHER_FS: &str = r#"#version 100
++precision highp float;
++varying vec2 uv;
++varying vec4 color;
++uniform sampler2D Texture;
++uniform float multiplier;
++uniform vec2 tex_size;
++
++float bayer2(vec2 p) {
++    vec2 f = floor(mod(p, 2.0));
++    return f.x * 2.0 + f.y * 3.0 - f.x * f.y * 4.0;
++}
++
++float bayer8(vec2 p) {
++    float b0 = bayer2(floor(p * 0.25));
++    float b1 = bayer2(floor(p * 0.5));
++    float b2 = bayer2(p);
++    return b2 * 16.0 + b1 * 4.0 + b0;
++}
++
++void main() {
++    vec4 px = texture2D(Texture, uv);
++    float a_real = sqrt(clamp(px.a, 0.0, 1.0));
++    float a_in = a_real * color.a;
++    if (a_in <= 0.001) {
++        gl_FragColor = vec4(0.0);
++        return;
++    }
++    vec3 rgb = clamp(px.rgb / a_real, 0.0, 1.0);
++    if (a_in * multiplier >= 0.999) {
++        gl_FragColor = vec4(rgb * color.rgb, 1.0);
++        return;
++    }
++    vec2 pix = floor(uv * tex_size);
++    float thresh = bayer8(pix);
++    float alpha = floor(a_in * multiplier * 64.0 + 0.5);
++    gl_FragColor = vec4(rgb * color.rgb, (thresh < alpha) ? 1.0 : 0.0);
++}"#;
++
++/// Returns true only for shaders that truly require reading `bkd` via an FBO snapshot.
++/// Additive (`LinearDodge`, `LinearDodgeAlpha`) and screen (`screen_alpha`) use pure hardware blending!
++pub fn needs_bkd_snapshot(sh: &SceneShader) -> bool {
++    if !sh.bg_tex {
++        return false;
++    }
++    !matches!(
++        sh.name.to_ascii_lowercase().as_str(),
++        "lineardodge.fx" | "lineardodgealpha.fx" | "screen_alpha.fx"
++    )
++}
++
++pub struct CustomShaders {
++    linear_dodge_alpha: Option<Material>,
++    color_burn: Option<Material>,
++    color_dodge: Option<Material>,
++    linear_dodge: Option<Material>,
++    saturation_mask: Option<Material>,
++    color_dodge_alpha: Option<Material>,
++    screen_alpha: Option<Material>,
++    char_colors: Option<Material>,
++    blur_mask: Option<Material>,
++    brightness_contrast: Option<Material>,
++    lens: Option<Material>,
++    cs_glow: Option<Material>,
++    crt: Option<Material>,
++    pixel_outline: Option<Material>,
++    alpha_dither: Option<Material>,
++}
++
++fn compile_bg(name: &str, fs: &str, uniforms: Vec<UniformDesc>) -> Option<Material> {
++    load_material(
++        ShaderSource::Glsl { vertex: BG_VS, fragment: fs },
++        MaterialParams {
++            uniforms,
++            textures: vec!["bkd".to_string()],
++            pipeline_params: PipelineParams {
++                color_blend: None,
++                ..Default::default()
++            },
++        },
++    )
++    .map_err(|e| eprintln!("custom shader {name} failed: {e:?}"))
++    .ok()
++}
++
++fn compile_sprite(name: &str, fs: &str, uniforms: Vec<UniformDesc>, blend: Option<BlendState>) -> Option<Material> {
++    load_material(
++        ShaderSource::Glsl { vertex: SPRITE_VS, fragment: fs },
++        MaterialParams {
++            uniforms,
++            pipeline_params: PipelineParams {
++                color_blend: blend,
++                ..Default::default()
++            },
++            ..Default::default()
++        },
++    )
++    .map_err(|e| eprintln!("custom shader {name} failed: {e:?}"))
++    .ok()
++}
++
++impl CustomShaders {
++    pub fn new() -> Self {
++        use BlendFactor::{One, OneMinusValue, Value};
++        let alpha = Some(BlendState::new(
++            Equation::Add,
++            Value(BlendValue::SourceAlpha),
++            OneMinusValue(BlendValue::SourceAlpha),
++        ));
++        let additive = Some(BlendState::new(Equation::Add, One, One));
++        let screen = Some(BlendState::new(
++            Equation::Add,
++            One,
++            OneMinusValue(BlendValue::SourceColor),
++        ));
++        Self {
++            linear_dodge_alpha: compile_sprite(
++                "LinearDodgeAlpha",
++                LINEAR_DODGE_ALPHA_FS,
++                vec![UniformDesc::new("fBlend", UniformType::Float1)],
++                additive,
++            ),
++            color_burn: compile_bg("ColorBurn", COLOR_BURN_FS, vec![]),
++            color_dodge: compile_bg("ColorDodge", COLOR_DODGE_FS, vec![]),
++            linear_dodge: compile_sprite("LinearDodge", LINEAR_DODGE_FS, vec![], additive),
++            saturation_mask: compile_bg(
++                "saturation_mask",
++                SATURATION_MASK_FS,
++                vec![UniformDesc::new("fBlend", UniformType::Float1)],
++            ),
++            color_dodge_alpha: compile_bg(
++                "color_dodge_alpha",
++                COLOR_DODGE_ALPHA_FS,
++                vec![UniformDesc::new("fBlend", UniformType::Float1)],
++            ),
++            screen_alpha: compile_sprite(
++                "screen_alpha",
++                SCREEN_ALPHA_FS,
++                vec![UniformDesc::new("fBlend", UniformType::Float1)],
++                screen,
++            ),
++            char_colors: compile_sprite(
++                "CharacterColorsNovel",
++                CHARACTER_COLORS_NOVEL_FS,
++                vec![
++                    UniformDesc::new("fR", UniformType::Float4),
++                    UniformDesc::new("fG", UniformType::Float4),
++                    UniformDesc::new("fB", UniformType::Float4),
++                    UniformDesc::new("fY", UniformType::Float4),
++                    UniformDesc::new("fC", UniformType::Float4),
++                    UniformDesc::new("fP", UniformType::Float4),
++                    UniformDesc::new("fCoeff", UniformType::Float1),
++                ],
++                alpha,
++            ),
++            blur_mask: compile_bg(
++                "blur_mask",
++                BLUR_MASK_FS,
++                vec![
++                    UniformDesc::new("blur_params", UniformType::Float4),
++                    UniformDesc::new("pixel_size", UniformType::Float2),
++                ],
++            ),
++            brightness_contrast: compile_sprite(
++                "BrightnessContrast",
++                BRIGHTNESS_CONTRAST_FS,
++                vec![UniformDesc::new("bc_params", UniformType::Float2)],
++                alpha,
++            ),
++            lens: compile_bg(
++                "Lens",
++                LENS_FS,
++                vec![
++                    UniformDesc::new("rect_uv", UniformType::Float4),
++                    UniformDesc::new("lens_params", UniformType::Float2),
++                ],
++            ),
++            cs_glow: compile_sprite(
++                "CS_Glow",
++                CS_GLOW_FS,
++                vec![
++                    UniformDesc::new("glow_color", UniformType::Float4),
++                    UniformDesc::new("glow_params", UniformType::Float2),
++                ],
++                alpha,
++            ),
++            crt: compile_sprite(
++                "CRT",
++                CRT_FS,
++                vec![
++                    UniformDesc::new("crt_params", UniformType::Float4),
++                    UniformDesc::new("tex_size", UniformType::Float2),
++                ],
++                None,
++            ),
++            pixel_outline: compile_sprite(
++                "PixelOutline_with_alpha",
++                PIXEL_OUTLINE_FS,
++                vec![
++                    UniformDesc::new("outline_color", UniformType::Float4),
++                    UniformDesc::new("fBlend", UniformType::Float1),
++                    UniformDesc::new("pixel_size", UniformType::Float2),
++                ],
++                alpha,
++            ),
++            alpha_dither: compile_sprite(
++                "AlphaDither",
++                ALPHA_DITHER_FS,
++                vec![
++                    UniformDesc::new("multiplier", UniformType::Float1),
++                    UniformDesc::new("tex_size", UniformType::Float2),
++                ],
++                alpha,
++            ),
++        }
++    }
++
++    /// Bind and configure uniforms for an object or layer custom shader.
++    pub fn bind(
++        &self,
++        sh: &SceneShader,
++        bkd: Option<&Texture2D>,
++        fb_size: (u32, u32),
++        rect_px: Option<Rect>,
++    ) -> bool {
++        let key = sh.name.to_ascii_lowercase();
++        let (tw, th) = (fb_size.0.max(1) as f32, fb_size.1.max(1) as f32);
++        let px_size = vec2(1.0 / tw, 1.0 / th);
++        let mat = match key.as_str() {
++            "lineardodgealpha.fx" => self.linear_dodge_alpha.as_ref().inspect(|m| {
++                m.set_uniform("fBlend", sh.float("fBlend", 1.0));
++            }),
++            "colorburn.fx" => self.color_burn.as_ref().inspect(|m| {
++                if let Some(b) = bkd {
++                    m.set_texture("bkd", b.clone());
++                }
++            }),
++            "colordodge.fx" => self.color_dodge.as_ref().inspect(|m| {
++                if let Some(b) = bkd {
++                    m.set_texture("bkd", b.clone());
++                }
++            }),
++            "lineardodge.fx" => self.linear_dodge.as_ref(),
++            "saturation_mask.fx" => self.saturation_mask.as_ref().inspect(|m| {
++                if let Some(b) = bkd {
++                    m.set_texture("bkd", b.clone());
++                }
++                m.set_uniform("fBlend", sh.float("fBlend", 1.0));
++            }),
++            "color_dodge_alpha.fx" => self.color_dodge_alpha.as_ref().inspect(|m| {
++                if let Some(b) = bkd {
++                    m.set_texture("bkd", b.clone());
++                }
++                m.set_uniform("fBlend", sh.float("fBlend", 1.0));
++            }),
++            "screen_alpha.fx" => self.screen_alpha.as_ref().inspect(|m| {
++                m.set_uniform("fBlend", sh.float("fBlend", 1.0));
++            }),
++            "charactercolorsnovel.fx" => self.char_colors.as_ref().inspect(|m| {
++                let c = |n: &str| {
++                    let v = sh.color(n, [0.0, 0.0, 0.0, 1.0]);
++                    vec4(v[0], v[1], v[2], v[3])
++                };
++                m.set_uniform("fR", c("fR"));
++                m.set_uniform("fG", c("fG"));
++                m.set_uniform("fB", c("fB"));
++                m.set_uniform("fY", c("fY"));
++                m.set_uniform("fC", c("fC"));
++                m.set_uniform("fP", c("fP"));
++                m.set_uniform("fCoeff", sh.float("fCoeff", 0.01));
++            }),
++            "blur_mask.fx" => self.blur_mask.as_ref().inspect(|m| {
++                if let Some(b) = bkd {
++                    m.set_texture("bkd", b.clone());
++                }
++                m.set_uniform(
++                    "blur_params",
++                    vec4(sh.float("fX", 0.0), sh.float("fY", 0.0), sh.float("fA", 0.0), 0.0),
++                );
++                m.set_uniform("pixel_size", px_size);
++            }),
++            "brightnesscontrast.fx" => self.brightness_contrast.as_ref().inspect(|m| {
++                m.set_uniform(
++                    "bc_params",
++                    vec2(sh.float("fBrightness", 0.0), sh.float("fContrast", 1.0)),
++                );
++            }),
++            "lens.fx" => self.lens.as_ref().inspect(|m| {
++                if let Some(b) = bkd {
++                    m.set_texture("bkd", b.clone());
++                }
++                let r = rect_px.unwrap_or(Rect::new(0.0, 0.0, tw, th));
++                let x0 = r.x / tw;
++                let x1 = (r.x + r.w) / tw;
++                let y0 = 1.0 - (r.y + r.h) / th;
++                let y1 = 1.0 - r.y / th;
++                m.set_uniform("rect_uv", vec4(x0, y0, x1, y1));
++                m.set_uniform("lens_params", vec2(sh.float("fCoeff", 1.0), sh.float("fBase", 0.8)));
++            }),
++            "cs_glow.fx" => self.cs_glow.as_ref().inspect(|m| {
++                let col = sh.color("fGlowColor", [1.0, 1.0, 1.0, 1.0]);
++                m.set_uniform("glow_color", vec4(col[0], col[1], col[2], col[3]));
++                m.set_uniform(
++                    "glow_params",
++                    vec2(sh.float("fGlowPower", 0.0015), sh.float("fContrast", 0.0)),
++                );
++            }),
++            "pixeloutline_with_alpha.fx" => self.pixel_outline.as_ref().inspect(|m| {
++                let col = sh.color("color", [0.0, 0.0, 0.0, 1.0]);
++                m.set_uniform("outline_color", vec4(col[0], col[1], col[2], col[3]));
++                m.set_uniform("fBlend", sh.float("fBlend", 1.0));
++                m.set_uniform("pixel_size", px_size);
++            }),
++            "alphadither.fx" => self.alpha_dither.as_ref().inspect(|m| {
++                m.set_uniform("multiplier", sh.float("multiplier", 1.0));
++                m.set_uniform("tex_size", vec2(tw, th));
++            }),
++            _ => None,
++        };
++        if let Some(m) = mat {
++            gl_use_material(m);
++            true
++        } else {
++            false
++        }
++    }
++
++    /// Bind the CRT frame post-process shader (used during final present to the screen).
++    pub fn bind_crt(&self, sh: &SceneShader, fb_size: (u32, u32)) -> bool {
++        if std::env::var_os("KLIKCORE_NO_CRT").is_some() {
++            return false;
++        }
++        let Some(m) = self.crt.as_ref() else {
++            return false;
++        };
++        let (tw, th) = (fb_size.0.max(1) as f32, fb_size.1.max(1) as f32);
++        m.set_uniform(
++            "crt_params",
++            vec4(
++                sh.float("inputGamma", 2.2),
++                sh.float("outputGamma", 2.5),
++                sh.float("distortion", 0.1),
++                sh.float("phase", 0.0),
++            ),
++        );
++        m.set_uniform("tex_size", vec2(tw, th));
++        gl_use_material(m);
++        true
++    }
++}
+diff --git a/src/render/text.rs b/src/render/text.rs
+index 87dc234..6e147ff 100644
+--- a/src/render/text.rs
++++ b/src/render/text.rs
+@@ -22,14 +22,21 @@ fn name_key(name: &str) -> String {
+ pub fn register_font(bytes: Vec<u8>) -> Option<String> {
+     let names = ttf_names(&bytes);
+     let family = names.first().cloned()?;
+-    let data = std::sync::Arc::new(bytes);
+     let mut map = EMBEDDED.get_or_init(Default::default).lock().ok()?;
++    if map.contains_key(&name_key(&family)) {
++        return Some(family);
++    }
++    let data = std::sync::Arc::new(bytes);
+     for n in names {
+         map.insert(name_key(&n), data.clone());
+     }
+     Some(family)
+ }
+ 
++pub fn has_embedded(face: &str) -> bool {
++    embedded(face).is_some()
++}
++
+ fn embedded(face: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+     EMBEDDED.get()?.lock().ok()?.get(&name_key(face)).cloned()
+ }
+@@ -207,7 +214,8 @@ impl Fonts {
+         if let Some(f) = self.by_file.get(&key) {
+             return Some(f.clone());
+         }
+-        let f = load_ttf_font_from_bytes(&data).ok()?;
++        let mut f = load_ttf_font_from_bytes(&data).ok()?;
++        f.set_filter(FilterMode::Nearest);
+         self.by_file.insert(key, f.clone());
+         Some(f)
+     }
+@@ -226,6 +234,9 @@ impl Fonts {
+     pub fn styled(&mut self, g: &GameData, handle: Option<u32>, face: Option<&str>, bold: Option<bool>, italic: Option<bool>) -> Option<Font> {
+         let entry = handle.and_then(|h| Self::entry(g, h));
+         let name = face.map(str::to_string).or_else(|| entry.map(|e| e.face_name.clone())).unwrap_or_else(|| "arial".into());
++        if let Some(f) = self.embedded_font(&name) {
++            return Some(f);
++        }
+         let b = bold.unwrap_or(entry.is_some_and(|e| e.weight >= 600));
+         let i = italic.unwrap_or(entry.is_some_and(|e| e.italic));
+         let path = find_font_file(&name, b, i).or_else(|| find_font_file(&name, b, false)).or_else(|| find_font_file(&name, false, false))?;
+@@ -242,6 +253,11 @@ impl Fonts {
+         let Some(h) = handle else { return (None, 16.0) };
+         let entry = Self::entry(g, h);
+         let size = entry.map_or(16.0, |e| (e.height.unsigned_abs() as f32).max(6.0));
++        if let Some(e) = entry {
++            if let Some(f) = self.embedded_font(&e.face_name) {
++                return (Some(f), size);
++            }
++        }
+         if !self.loaded.contains_key(&h) {
+             let font = entry.and_then(|e| {
+                 let path = find_font_file(&e.face_name, e.weight >= 600, e.italic)
+@@ -325,6 +341,6 @@ pub fn draw_text_box(
+             color,
+             ..Default::default()
+         };
+-        draw_text_ex(line, lx, top + ascent + line_h * i as f32, params);
++        draw_text_ex(line, lx.round(), (top + ascent + line_h * i as f32).round(), params);
+     }
+ }
+diff --git a/src/runtime/events.rs b/src/runtime/events.rs
+index 7db643f..db42ee4 100644
+--- a/src/runtime/events.rs
++++ b/src/runtime/events.rs
+@@ -416,9 +416,15 @@ impl Runtime {
+         self.eval_param(a, i, sel, cur).as_i32()
+     }
+ 
+-    /// Index parameter for alterable/global values: shorts are 0-based.
++    /// Index parameter for alterable/global values: shorts (49/50/59) are 0-based,
++    /// while GlobalValueExpression (code 52) is 1-based in Fusion 2.5 (matching expr -1/2).
+     fn param_index(&self, a: &Ace, i: usize, sel: &Sel, cur: Option<(u16, usize)>) -> usize {
+-        self.param_i(a, i, sel, cur).max(0) as usize
++        let v = self.param_i(a, i, sel, cur);
++        if a.params.get(i).is_some_and(|p| p.code == 52) {
++            (v - 1).max(0) as usize
++        } else {
++            v.max(0) as usize
++        }
+     }
+ 
+     fn param_colour(a: &Ace, i: usize) -> Option<[u8; 4]> {
+@@ -668,6 +674,11 @@ impl Runtime {
+                     continue;
+                 }
+                 GroupInfo::End => {
++                    if self.triggered_pass == Trigger::None && !self.end_of_frame_pass {
++                        if let Some(&gid) = ix.parents[gi].last() {
++                            self.group_just_activated.remove(&(gid as u32));
++                        }
++                    }
+                     gi += 1;
+                     continue;
+                 }
+@@ -1103,7 +1114,12 @@ impl Runtime {
+                 let (cmp, rhs) = self.param_cmp(c, 1, sel, None);
+                 Value::Str(self.global_string(idx)).compare(cmp, &rhs)
+             }
+-            (SYS, -23) => self.group_just_activated.contains(&(gi as u32)),
++            (SYS, -23) => self
++                .loop_events_index()
++                .parents
++                .get(gi)
++                .and_then(|p| p.last())
++                .is_some_and(|&gid| self.group_just_activated.contains(&(gid as u32))),
+             (SYS, -26) => {
+                 let chance = self.param_i(c, 0, sel, None).max(0) as u32;
+                 let out_of = self.param_i(c, 1, sel, None).max(1) as u32;
+@@ -1542,6 +1558,42 @@ impl Runtime {
+             -21 => self.filter(oi, sel, neg, |rt, _, i| {
+                 rt.instances[i].movement.path_finished
+             }),
++            // Fusion 2.5+ fused multi-alterable-value + flag condition (param code 68, 76 bytes).
++            -25 if c.params.first().is_some_and(|p| p.code == 68) => {
++                let raw = match c.params.first().map(|p| &p.value) {
++                    Some(Param::Raw(b)) if b.len() >= 76 => b.as_slice(),
++                    _ => return neg,
++                };
++                let mask = u32::from_le_bytes(raw[0..4].try_into().unwrap());
++                let flag_mask = u32::from_le_bytes(raw[4..8].try_into().unwrap());
++                let flag_vals = u32::from_le_bytes(raw[8..12].try_into().unwrap());
++                let mut checks: [_; 4] = std::array::from_fn(|_| (0usize, Comparison::Equal, Value::Int(0)));
++                let mut count = 0usize;
++                for s in 0..4 {
++                    let nib = (mask >> (s * 4)) & 0xF;
++                    if nib & 1 != 0 {
++                        let off = 12 + s * 16;
++                        let idx = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
++                        let cmp = Comparison::from_i16(u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap()) as i16);
++                        let rhs = if nib & 4 != 0 {
++                            Value::Float(f64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap()))
++                        } else {
++                            Value::Int(i32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap()))
++                        };
++                        checks[count] = (idx, cmp, rhs);
++                        count += 1;
++                    }
++                }
++                self.filter(oi, sel, neg, |rt, _, i| {
++                    let inst = &rt.instances[i];
++                    if (inst.flags & flag_mask) != (flag_vals & flag_mask) {
++                        return false;
++                    }
++                    checks[..count]
++                        .iter()
++                        .all(|(idx, cmp, rhs)| inst.value(*idx).compare(*cmp, rhs))
++                })
++            }
+             -24 | -25 => self.filter(oi, sel, neg, |rt, s, i| {
+                 let bit = rt.param_i(c, 0, s, cur(i)) & 31;
+                 let on = rt.instances[i].flags & (1 << bit) != 0;
+@@ -1611,6 +1663,11 @@ impl Runtime {
+                 let (cmp, v) = rt.param_cmp(c, 0, s, cur(i));
+                 Value::Float(rt.instances[i].angle).compare(cmp, &v)
+             }),
++            // Active: compare X scale (-83).
++            -83 if c.object_type == 2 => self.filter(oi, sel, neg, |rt, s, i| {
++                let (cmp, v) = rt.param_cmp(c, 0, s, cur(i));
++                Value::Float(rt.instances[i].scale_x).compare(cmp, &v)
++            }),
+             -81 if c.object_type == 7 => self.filter(oi, sel, neg, |rt, s, i| {
+                 let (cmp, v) = rt.param_cmp(c, 0, s, cur(i));
+                 rt.instances[i].counter.compare(cmp, &v)
+@@ -1667,8 +1724,8 @@ impl Runtime {
+             (SYS, 43) => {}
+             (SYS, 44) => self.child_break = true,
+             // Execute external program (path, command line, flags).
+-            // Load a font from a file: text uses installed fonts (or the default) instead.
+-            (SYS, 25) => {}
++            // Extract (25) / release (26) embedded binary files: SaveFs reads them directly from chunk 0x2238.
++            (SYS, 25) | (SYS, 26) => {}
+             (SYS, 22) => {
+                 let path = self.eval_param(a, 0, sel, None).as_string();
+                 let args = self.eval_param(a, 1, sel, None).as_string();
+@@ -1754,13 +1811,25 @@ impl Runtime {
+                 self.center_display(None, Some(y));
+             }
+             (GAME, 16) => {
+-                self.frame_rate = self.eval_param(a, 0, sel, None).as_i32().clamp(1, 1000) as u32
++                let max_fps = std::env::var("KLIKCORE_MAX_FPS")
++                    .ok()
++                    .and_then(|v| v.parse::<u32>().ok())
++                    .unwrap_or(1000)
++                    .clamp(1, 1000);
++                self.frame_rate = (self.eval_param(a, 0, sel, None).as_i32().clamp(1, 1000) as u32).min(max_fps);
+             }
+             // Parameterless display options (vsync / window mode): the viewer's own
+             // settings decide those.
+             (GAME, 19) | (GAME, 20) => {}
+-            // Set a frame shader parameter: shaders aren't run.
+-            (GAME, 33) => {}
++            // Set a frame shader parameter (name, value).
++            (GAME, 33) => {
++                let name = self.eval_param(a, 0, sel, None).as_string();
++                let v = self.eval_param(a, 1, sel, None);
++                match self.frame_shader_params.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
++                    Some(e) => e.1 = v,
++                    None => self.frame_shader_params.push((name, v)),
++                }
++            }
+             // Fullscreen on (14) / off (15): the viewer applies it.
+             (GAME, 14) => self.fullscreen_request = Some(true),
+             (GAME, 15) => self.fullscreen_request = Some(false),
+@@ -1772,6 +1841,9 @@ impl Runtime {
+             (GAME, 23) => {
+                 if let Some(Param::Colour(c)) = a.params.first().map(|p| &p.value) {
+                     self.background_color = *c;
++                } else {
++                    let v = self.param_i(a, 0, sel, None);
++                    self.background_color = [(v & 255) as u8, ((v >> 8) & 255) as u8, ((v >> 16) & 255) as u8, 255];
+                 }
+             }
+             (TIMER, 0) => self.timer_ms = self.eval_param(a, 0, sel, None).as_f64(),
+@@ -2034,7 +2106,12 @@ impl Runtime {
+                 self.loops.insert(key, s);
+             }
+             None => {
+-                self.loops.remove(&key);
++                // Keep final loop index (equals `times` when not stopped early), matching
++                // Fusion 2.5 where post-loop events test `LoopIndex("name") >= N`.
++                if let Some(l) = self.loops.get_mut(&key) {
++                    l.index = i;
++                    l.stop = false;
++                }
+             }
+         }
+     }
+@@ -2123,6 +2200,16 @@ impl Runtime {
+                 return;
+             }
+             if label.eq_ignore_ascii_case("ext:layer") && a.num == 129 {
++                let layer_name = self.eval_param(a, 0, sel, cur).as_string();
++                let param_name = self.eval_param(a, 1, sel, cur).as_string();
++                let val = self.eval_param(a, 2, sel, cur);
++                if let Some(layer) = self.layer_named(&layer_name) {
++                    let entry = self.layer_shader_params.entry(layer).or_default();
++                    match entry.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&param_name)) {
++                        Some(e) => e.1 = val,
++                        None => entry.push((param_name, val)),
++                    }
++                }
+                 return;
+             }
+             // Mouse object: moving the real pointer (80 / 81) isn't done.
+@@ -2513,8 +2600,9 @@ impl Runtime {
+                 self.instances[idx].font_face = (!face.trim().is_empty()).then_some(face);
+             }
+             (_, 51) => {
+-                self.instances[idx].font_size =
+-                    Some(self.eval_param(a, 0, sel, cur).as_f64().abs().max(1.0) as f32)
++                // Fusion "Set font size" passes points; convert to 96 DPI pixels (pt * 4 / 3).
++                let pt = self.eval_param(a, 0, sel, cur).as_f64().abs().max(1.0) as f32;
++                self.instances[idx].font_size = Some((pt * 4.0 / 3.0).round().max(1.0));
+             }
+             (_, 56) => {
+                 if let Some(c) =
+@@ -2767,6 +2855,15 @@ pub(super) fn player_index(object_info: u16) -> usize {
+ /// "start of frame" when the frame begins, and input conditions ("upon pressing a key",
+ /// "user clicks", "user clicks on an object") when the input arrives.
+ fn trigger_kind(group: &EventGroup) -> Trigger {
++    // In Fusion, any event containing OR (filtered -24 / logical -25) is demoted from
++    // an immediate triggered event to a regular main-pass event so all OR branches run.
++    if group
++        .conditions
++        .iter()
++        .any(|c| c.object_type == SYS && matches!(c.num, -24 | -25))
++    {
++        return Trigger::None;
++    }
+     match group.conditions.first() {
+         Some(c) if c.negated() => Trigger::None,
+         Some(c) if c.object_type == MOUSE && matches!(c.num, -1 | -5 | -6 | -7 | -9) => Trigger::Input,
+diff --git a/src/runtime/expr.rs b/src/runtime/expr.rs
+index aa055ad..460e6e1 100644
+--- a/src/runtime/expr.rs
++++ b/src/runtime/expr.rs
+@@ -151,7 +151,16 @@ impl<'a> Eval<'a> {
+                 7 => Value::Str(rt.files.app_directory()),
+                 8 => Value::Str(rt.files.app_path()),
+                 9 => Value::Str(rt.files.app_file.to_string_lossy().into_owned()),
+-                56 | 57 => Value::Str(std::env::temp_dir().to_string_lossy().into_owned()),
++                39 => Value::Str(String::new()),
++                56 => Value::Str(std::env::temp_dir().to_string_lossy().into_owned()),
++                57 => {
++                    let arg = s(0);
++                    if arg.is_empty() {
++                        Value::Str(std::env::temp_dir().to_string_lossy().into_owned())
++                    } else {
++                        Value::Str(arg)
++                    }
++                }
+                 5 => {
+                     let v = s(0).trim().parse::<f64>().unwrap_or(0.0);
+                     Value::number(v, v.fract() != 0.0)
+@@ -204,9 +213,12 @@ impl<'a> Eval<'a> {
+                         a.get(1).cloned().unwrap_or_default()
+                     }
+                 }
+-                42 => Value::Int(
+-                    (f(0) as i32 & 255) | (f(1) as i32 & 255) << 8 | (f(2) as i32 & 255) << 16,
+-                ),
++                42 => {
++                    let r = f(0).round().clamp(0.0, 255.0) as i32;
++                    let g = f(1).round().clamp(0.0, 255.0) as i32;
++                    let b = f(2).round().clamp(0.0, 255.0) as i32;
++                    Value::Int(r | (g << 8) | (b << 16))
++                }
+                 43 => Value::Int(f(0) as i32 & 255),
+                 44 => Value::Int((f(0) as i32 >> 8) & 255),
+                 45 => Value::Int((f(0) as i32 >> 16) & 255),
+@@ -236,6 +248,8 @@ impl<'a> Eval<'a> {
+                     let span = (hi - lo + 1).max(1) as u32;
+                     Value::Int((lo + rt.random(span) as i64) as i32)
+                 }
++                // Fusion 2.5+: RuntimeName$ ("Windows", "Playstation 4", "Xbox One", "Switch", ...).
++                67 => Value::Str("Windows".into()),
+                 n => rt.note_unimplemented(format!("expr -1/{n}"), Value::Int(0)),
+             },
+             -3 => match t.num {
+diff --git a/src/runtime/ext/ctrlx.rs b/src/runtime/ext/ctrlx.rs
+index cb1557d..4dedf43 100644
+--- a/src/runtime/ext/ctrlx.rs
++++ b/src/runtime/ext/ctrlx.rs
+@@ -19,6 +19,7 @@ pub type Keys = Rc<RefCell<HashSet<u16>>>;
+ 
+ pub struct ControlX {
+     pub keys: Keys,
++    pub pressed: Keys,
+ }
+ 
+ /// Windows virtual-key code for a key name as Windows' key-name API spells it.
+@@ -116,13 +117,18 @@ impl Extension for KeyObject {
+ 
+ impl Extension for ControlX {
+     fn condition(&self, idx: usize, args: &[Value], _cmp: Comparison, _fs: &SaveFs) -> Option<bool> {
++        let has_key = |set: &Keys, name: &str| {
++            vk_for_name(name).is_some_and(|vk| {
++                let keys = set.borrow();
++                keys.contains(&vk)
++                    || matches!(vk, 0x10..=0x12)
++                        && keys.iter().any(|k| (0xA0..=0xA5).contains(k) && (k - 0xA0) / 2 == vk - 0x10)
++            })
++        };
+         match idx {
+-            0 => Some(vk_for_name(&arg_s(args, 0)).is_some_and(|vk| {
+-                let keys = self.keys.borrow();
+-                // Shift / Ctrl / Alt by name match either side.
+-                keys.contains(&vk) || matches!(vk, 0x10..=0x12) && keys.iter().any(|k| (0xA0..=0xA5).contains(k) && (k - 0xA0) / 2 == vk - 0x10)
+-            })),
+-            4 | 9 => Some(self.keys.borrow().iter().any(|&k| k > 6)),
++            0 => Some(has_key(&self.keys, &arg_s(args, 0))),
++            1 => Some(has_key(&self.pressed, &arg_s(args, 0))),
++            4 | 9 => Some(self.keys.borrow().iter().any(|&k| k > 6) || self.pressed.borrow().iter().any(|&k| k > 6)),
+             5 => Some(self.keys.borrow().contains(&(arg_i(args, 0).clamp(0, 255) as u16))),
+             _ => Some(false),
+         }
+diff --git a/src/runtime/ext/ini.rs b/src/runtime/ext/ini.rs
+index b389421..0994d20 100644
+--- a/src/runtime/ext/ini.rs
++++ b/src/runtime/ext/ini.rs
+@@ -67,8 +67,7 @@ impl Ini {
+             .unwrap_or_default();
+     }
+ 
+-    fn save(&self, fs: &SaveFs) {
+-        let Some(p) = &self.path else { return };
++    fn serialize(&self) -> String {
+         let mut text = String::new();
+         for (g, items) in &self.data {
+             text.push_str(&format!("[{g}]\r\n"));
+@@ -76,6 +75,12 @@ impl Ini {
+                 text.push_str(&format!("{k}={v}\r\n"));
+             }
+         }
++        text
++    }
++
++    fn save(&self, fs: &SaveFs) {
++        let Some(p) = &self.path else { return };
++        let text = self.serialize();
+         if let Err(e) = fs.write(p, text.as_bytes()) {
+             // The sandboxed copy (the game's own path is never written).
+             eprintln!("ini: cannot write {} (for {p}): {e}", fs.sandboxed(p).display());
+@@ -281,6 +286,30 @@ impl Extension for IniPlus {
+             }
+             // Delete a group (a game's "delete save" button).
+             28 => ini.delete(&arg_s(args, 0), None, fs),
++            // Load INI contents from a string (mode 0 = replace, non-zero = merge).
++            48 => {
++                let parsed = parse(&arg_s(args, 0));
++                if arg_i(args, 1) == 0 {
++                    ini.data = parsed;
++                } else {
++                    for (g, items) in parsed {
++                        for (k, v) in items {
++                            let gi = match ini.data.iter().position(|(eg, _)| eg.eq_ignore_ascii_case(&g)) {
++                                Some(i) => i,
++                                None => {
++                                    ini.data.push((g.clone(), Vec::new()));
++                                    ini.data.len() - 1
++                                }
++                            };
++                            let entries = &mut ini.data[gi].1;
++                            match entries.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(&k)) {
++                                Some(e) => e.1 = v,
++                                None => entries.push((k, v)),
++                            }
++                        }
++                    }
++                }
++            }
+             _ => return false,
+         }
+         true
+@@ -299,6 +328,8 @@ impl Extension for IniPlus {
+                 })
+             }
+             8 => Some(self.get_value(&arg_s(args, 0), &arg_s(args, 1), args.get(2))),
++            // SaveToString$: serialize current INI data into a string.
++            25 => Some(Value::Str(self.ini.borrow().serialize())),
+             _ => None,
+         }
+     }
+diff --git a/src/runtime/ext/kcfile.rs b/src/runtime/ext/kcfile.rs
+index 1ce314b..cc450da 100644
+--- a/src/runtime/ext/kcfile.rs
++++ b/src/runtime/ext/kcfile.rs
+@@ -22,6 +22,7 @@ impl Extension for FileObject {
+         let path = arg_s(args, 0);
+         let path = path.trim_end_matches(['\\', '/']);
+         match idx {
++            1 => Some(fs.exists(path) || fs.dir_exists(path)),
+             4 => Some(fs.exists(path)),
+             5 => Some(fs.dir_exists(path)),
+             _ => None,
+@@ -48,9 +49,17 @@ impl Extension for FileObject {
+         true
+     }
+ 
+-    fn expression(&self, idx: usize, _args: &[Value], _fs: &SaveFs) -> Option<Value> {
++    fn expression(&self, idx: usize, _args: &[Value], fs: &SaveFs) -> Option<Value> {
+         match idx {
+             27 => Some(Value::Str(documents())),
++            28 => {
++                let appdata = fs
++                    .appdata
++                    .as_ref()
++                    .map(|p| p.to_string_lossy().trim_end_matches(['\\', '/']).to_string())
++                    .unwrap_or_else(|| crate::runtime::files::PROTON_APPDATA.to_string());
++                Some(Value::Str(appdata))
++            }
+             _ => None,
+         }
+     }
+diff --git a/src/runtime/ext/mod.rs b/src/runtime/ext/mod.rs
+index 1c54153..40e48c8 100644
+--- a/src/runtime/ext/mod.rs
++++ b/src/runtime/ext/mod.rs
+@@ -15,6 +15,7 @@ mod kcfile;
+ mod kcarray;
+ mod misc;
+ mod moo;
++pub mod xboxgamepad;
+ 
+ use super::files::SaveFs;
+ use super::value::Value;
+@@ -33,13 +34,23 @@ pub struct Shared {
+     gsx: gsx::Store,
+     /// Keys held this tick (for extensions that test the keyboard).
+     pub keys: ctrlx::Keys,
++    /// Keys pressed on this tick's edge (for Control X condition 1 / -82).
++    pub keys_pressed: ctrlx::Keys,
+     /// Ticks run so far (for extensions with events that fire on a later tick).
+     pub tick: std::rc::Rc<std::cell::Cell<u64>>,
++    /// Live player-1 gamepad state for XBOXGamepad.mfx.
++    pub xbox_pad: xboxgamepad::SharedXboxPad,
+ }
+ 
+ impl Default for Shared {
+     fn default() -> Self {
+-        Self { gsx: gsx::new_store(), keys: Default::default(), tick: Default::default() }
++        Self {
++            gsx: gsx::new_store(),
++            keys: Default::default(),
++            keys_pressed: Default::default(),
++            tick: Default::default(),
++            xbox_pad: Default::default(),
++        }
+     }
+ }
+ 
+@@ -100,7 +111,7 @@ pub fn create(name: &str, data: Option<&[u8]>, shared: &Shared) -> Option<Box<dy
+         "kcini" => Some(Box::new(ini::Ini::default())),
+         "ini++15" => Some(Box::new(ini::IniPlus::from_data(data))),
+         "kcarray" => Some(Box::new(kcarray::KcArray::from_data(data))),
+-        "ctrlx" => Some(Box::new(ctrlx::ControlX { keys: shared.keys.clone() })),
++        "ctrlx" => Some(Box::new(ctrlx::ControlX { keys: shared.keys.clone(), pressed: shared.keys_pressed.clone() })),
+         "key" => Some(Box::new(ctrlx::KeyObject { keys: shared.keys.clone() })),
+         "joystick" => Some(Box::new(joystick::Joypad)),
+         // Japanese text input mode: nothing to do.
+@@ -128,8 +139,9 @@ pub fn create(name: &str, data: Option<&[u8]>, shared: &Shared) -> Option<Box<dy
+         // SDL Joystick (BetterControllers) and webcam objects (SunkenCamera) report no device,
+         // so games use their keyboard / mouse controls (gamepads drive those through
+         // KlikCore's own controller support).
+-        "ultimatefullscreen" | "xboxgamepad" | "joystick2" | "bettercontrollers" | "sunkencamera" => Some(Box::new(inert::Inert)),
+-        "kcwctrl" | "drpc" | "hiddenproperties" | "android" | "inappandroid" | "xna" | "androidplus" | "multipletouch" => {
++        "xboxgamepad" => Some(Box::new(xboxgamepad::XboxGamepad { state: shared.xbox_pad.clone() })),
++        "ultimatefullscreen" | "joystick2" | "bettercontrollers" | "sunkencamera" => Some(Box::new(inert::Inert)),
++        "kcwctrl" | "drpc" | "hiddenproperties" | "android" | "inappandroid" | "xna" | "androidplus" | "multipletouch" | "playstation" | "xboxoneextension" => {
+             Some(Box::new(inert::Inert))
+         }
+         _ => None,
+diff --git a/src/runtime/ext/xboxgamepad.rs b/src/runtime/ext/xboxgamepad.rs
+new file mode 100644
+index 0000000..1a162cf
+--- /dev/null
++++ b/src/runtime/ext/xboxgamepad.rs
+@@ -0,0 +1,133 @@
++//! Native "XBOX Gamepad" object (`XBOXGamepad.mfx`), fed directly from gilrs.
++//!
++//! Indices verified from Fusion's XBOXGamepad.mfx menu order and Afterdream's event sheets:
++//! - Conditions (idx = -num - 81):
++//!   0 connected, 1 A, 2 B, 3 X, 4 Y, 5 LB, 6 RB, 7 LStick, 8 RStick,
++//!   9 LT, 10 RT, 11 Start, 12 DPadUp, 13 DPadDown, 14 DPadLeft, 15 DPadRight,
++//!   16 Back, 17 AnyButton.
++//!   All take a player bitmask (1..=15; bit 0 = player 1).
++//! - Actions: 0 vibrate (accepted as no-op).
++//! - Expressions (idx = num - 80):
++//!   0 LeftStickX (-100..=100), 1 LeftStickY (-100..=100, negative = up, positive = down),
++//!   2 RightStickX (-100..=100), 3 RightStickY (-100..=100),
++//!   4 LeftTrigger (0..=100), 5 RightTrigger (0..=100).
++
++use super::{arg_i, Extension};
++use crate::ctf_loader::events::Comparison;
++use crate::runtime::files::SaveFs;
++use crate::runtime::value::Value;
++use std::cell::RefCell;
++use std::rc::Rc;
++
++/// Snapshot of player-1 controller state shared between the renderer (gilrs) and runtime.
++#[derive(Debug, Default, Clone, Copy)]
++pub struct XboxPadState {
++    pub connected: bool,
++    pub a: bool,
++    pub b: bool,
++    pub x: bool,
++    pub y: bool,
++    pub lb: bool,
++    pub rb: bool,
++    pub lstick: bool,
++    pub rstick: bool,
++    pub start: bool,
++    pub back: bool,
++    pub dpad_up: bool,
++    pub dpad_down: bool,
++    pub dpad_left: bool,
++    pub dpad_right: bool,
++    /// Sticks in -100..=100 (Y negative = up, positive = down, matching XBOXGamepad.mfx).
++    pub lx: i32,
++    pub ly: i32,
++    pub rx: i32,
++    pub ry: i32,
++    /// Triggers in 0..=100.
++    pub lt: i32,
++    pub rt: i32,
++}
++
++impl XboxPadState {
++    pub fn any_button(&self) -> bool {
++        self.a
++            || self.b
++            || self.x
++            || self.y
++            || self.lb
++            || self.rb
++            || self.lstick
++            || self.rstick
++            || self.start
++            || self.back
++            || self.dpad_up
++            || self.dpad_down
++            || self.dpad_left
++            || self.dpad_right
++            || self.lt > 20
++            || self.rt > 20
++    }
++}
++
++pub type SharedXboxPad = Rc<RefCell<XboxPadState>>;
++
++pub struct XboxGamepad {
++    pub state: SharedXboxPad,
++}
++
++fn player_one_selected(args: &[Value]) -> bool {
++    let mask = arg_i(args, 0);
++    // Mask 0 or odd mask (bit 0 = player 1, e.g. 1 or 15) includes player 1.
++    mask == 0 || (mask & 1) != 0
++}
++
++impl Extension for XboxGamepad {
++    fn condition(&self, idx: usize, args: &[Value], _cmp: Comparison, _fs: &SaveFs) -> Option<bool> {
++        let s = *self.state.borrow();
++        if !s.connected || !player_one_selected(args) {
++            return Some(false);
++        }
++        let r = match idx {
++            0 => s.connected,
++            1 => s.a,
++            2 => s.b,
++            3 => s.x,
++            4 => s.y,
++            5 => s.lb,
++            6 => s.rb,
++            7 => s.lstick,
++            8 => s.rstick,
++            9 => s.lt > 20,
++            10 => s.rt > 20,
++            11 => s.start,
++            12 => s.dpad_up,
++            13 => s.dpad_down,
++            14 => s.dpad_left,
++            15 => s.dpad_right,
++            16 => s.back,
++            17 => s.any_button(),
++            _ => false,
++        };
++        Some(r)
++    }
++
++    fn action(&mut self, _idx: usize, _args: &[Value], _fs: &SaveFs) -> bool {
++        true
++    }
++
++    fn expression(&self, idx: usize, args: &[Value], _fs: &SaveFs) -> Option<Value> {
++        let s = *self.state.borrow();
++        if !s.connected || !player_one_selected(args) {
++            return Some(Value::Int(0));
++        }
++        let v = match idx {
++            0 => s.lx,
++            1 => s.ly,
++            2 => s.rx,
++            3 => s.ry,
++            4 => s.lt,
++            5 => s.rt,
++            _ => 0,
++        };
++        Some(Value::Int(v))
++    }
++}
+diff --git a/src/runtime/files.rs b/src/runtime/files.rs
+index af4e6ad..cbdd04e 100644
+--- a/src/runtime/files.rs
++++ b/src/runtime/files.rs
+@@ -28,6 +28,8 @@ pub struct SaveFs {
+     pub isolated: bool,
+     /// Original files already noted in ORIGINALS_LIST this session.
+     noted: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
++    /// Embedded binary files from chunk 0x2238 (normalized path, basename, data).
++    binary_files: std::sync::Arc<Vec<(String, String, crate::ctf_loader::Blob)>>,
+ }
+ 
+ /// In a save folder: the game paths of original files the game has read (one per line),
+@@ -241,9 +243,35 @@ impl SaveFs {
+             virtual_store,
+             isolated: false,
+             noted: Default::default(),
++            binary_files: std::sync::Arc::new(Vec::new()),
+         }
+     }
+ 
++    /// Attach embedded binary files (chunk 0x2238) so games can read them by path or basename.
++    pub fn with_binary_files(mut self, files: &[(String, crate::ctf_loader::Blob)]) -> Self {
++        let entries = files
++            .iter()
++            .map(|(name, blob)| {
++                let n = norm(name);
++                let base = n.rsplit('\\').next().unwrap_or(&n).to_string();
++                (n, base, blob.clone())
++            })
++            .collect();
++        self.binary_files = std::sync::Arc::new(entries);
++        self
++    }
++
++    /// Look up an embedded binary file by full normalized path or basename.
++    pub fn find_binary(&self, path: &str) -> Option<&[u8]> {
++        let n = norm(path);
++        let base = n.rsplit('\\').next().unwrap_or(&n);
++        self.binary_files
++            .iter()
++            .find(|(full, _, _)| *full == n)
++            .or_else(|| self.binary_files.iter().find(|(_, b, _)| !base.is_empty() && b == base))
++            .map(|(_, _, blob)| &blob[..])
++    }
++
+     /// With the original game's Proton prefix (`.../pfx/drive_c`), for the save manager.
+     pub fn with_prefix(mut self, prefix: Option<PathBuf>) -> Self {
+         self.prefix = prefix;
+@@ -329,11 +357,13 @@ impl SaveFs {
+         if let Ok(b) = std::fs::read(self.sandboxed(path)) {
+             return Some(b);
+         }
+-        let b = self.real_allowed(path).then(|| std::fs::read(self.real(path)).ok()).flatten()?;
+-        if !self.isolated {
+-            self.note_original(path);
++        if let Some(b) = self.real_allowed(path).then(|| std::fs::read(self.real(path)).ok()).flatten() {
++            if !self.isolated {
++                self.note_original(path);
++            }
++            return Some(b);
+         }
+-        Some(b)
++        self.find_binary(path).map(|b| b.to_vec())
+     }
+ 
+     /// Read a game data file (a sound, an image) the same way, without counting it as a save.
+@@ -341,6 +371,7 @@ impl SaveFs {
+         std::fs::read(self.sandboxed(path))
+             .ok()
+             .or_else(|| self.real_allowed(path).then(|| std::fs::read(self.real(path)).ok()).flatten())
++            .or_else(|| self.find_binary(path).map(|b| b.to_vec()))
+     }
+ 
+     /// Remember that the game read an original file (see ORIGINALS_LIST).
+@@ -430,7 +461,9 @@ impl SaveFs {
+     }
+ 
+     pub fn exists(&self, path: &str) -> bool {
+-        self.sandboxed(path).is_file() || (self.real_allowed(path) && self.real(path).is_file())
++        self.sandboxed(path).is_file()
++            || (self.real_allowed(path) && self.real(path).is_file())
++            || self.find_binary(path).is_some()
+     }
+ 
+     /// A folder exists (in the save folder, or at the real location).
+diff --git a/src/runtime/mod.rs b/src/runtime/mod.rs
+index 64d5999..579a171 100644
+--- a/src/runtime/mod.rs
++++ b/src/runtime/mod.rs
+@@ -273,7 +273,7 @@ pub struct Runtime {
+     /// Native extension implementations, one per extension type (they persist across frames).
+     /// Native extension state per object (two Ini objects keep separate files).
+     exts: HashMap<u16, Box<dyn ext::Extension>>,
+-    ext_shared: ext::Shared,
++    pub(crate) ext_shared: ext::Shared,
+     /// State of "global" objects, carried into the next frame that has them.
+     globals: HashMap<u16, GlobalObjectState>,
+     /// True while running the "end of frame" events before a frame change.
+@@ -309,6 +309,10 @@ pub struct Runtime {
+     pub fullscreen_request: Option<bool>,
+     /// The frame's colour tint (RGB, 255 = none), multiplied into everything drawn.
+     pub frame_tint: [u8; 3],
++    /// Frame shader parameter overrides set via action (-3, 33).
++    pub frame_shader_params: Vec<(String, Value)>,
++    /// Per-layer shader parameter overrides set via Layer object action (36, 129).
++    pub layer_shader_params: HashMap<usize, Vec<(String, Value)>>,
+ }
+ 
+ /// What the Layer object changed about a layer.
+@@ -349,7 +353,8 @@ impl Runtime {
+         let files = files::SaveFs::new(
+             &game.path,
+             save_root.unwrap_or_else(|| files::default_save_root(&title)),
+-        );
++        )
++        .with_binary_files(&game.binary_files);
+         let mut qualifiers: HashMap<u16, Vec<u16>> = HashMap::default();
+         for o in &game.objects {
+             if let ObjectProperties::Common(c) = &o.props {
+@@ -362,8 +367,13 @@ impl Runtime {
+             game.header.window_width.max(1) as f64,
+             game.header.window_height.max(1) as f64,
+         );
++        let max_fps = std::env::var("KLIKCORE_MAX_FPS")
++            .ok()
++            .and_then(|v| v.parse::<u32>().ok())
++            .unwrap_or(1000)
++            .clamp(1, 1000);
+         let mut rt = Runtime {
+-            frame_rate: game.header.frame_rate.clamp(1, 1000),
++            frame_rate: game.header.frame_rate.clamp(1, max_fps),
+             global_values: game.global_values.iter().map(|&v| Value::Int(v)).collect(),
+             global_strings: game.global_strings.clone(),
+             score: [game.header.initial_score as i32; 4],
+@@ -427,6 +437,8 @@ impl Runtime {
+             for_each: Vec::new(),
+             fullscreen_request: None,
+             frame_tint: [255; 3],
++            frame_shader_params: Vec::new(),
++            layer_shader_params: HashMap::default(),
+             obstacle_cache: RefCell::new(None),
+             profile: std::env::var_os("KLIKCORE_PROFILE").map(|_| RefCell::new(HashMap::default())),
+             ace_profile: (std::env::var("KLIKCORE_PROFILE").as_deref() == Ok("ace")).then(|| RefCell::new(HashMap::default())),
+@@ -443,6 +455,87 @@ impl Runtime {
+         self.layer_fx.get(&layer).copied().unwrap_or_default()
+     }
+ 
++    /// Resolve a Fusion 2.5+ shader reference plus any runtime parameter overrides.
++    pub fn resolve_shader(
++        &self,
++        sref: &crate::ctf_loader::shaders::ShaderRef,
++        overrides: &[(String, Value)],
++    ) -> Option<crate::render::scene::SceneShader> {
++        let def = self.game.shaders.get(sref.shader_idx)?;
++        let mut params = Vec::with_capacity(def.params.len());
++        for (k, (name, kind)) in def.params.iter().enumerate() {
++            let raw = sref.params.get(k).copied().unwrap_or(0);
++            let mut f = match *kind {
++                0 => (raw as i32) as f32,
++                1 | 3 => f32::from_bits(raw),
++                _ => 0.0,
++            };
++            let mut col = if *kind == 2 {
++                [
++                    (raw & 0xFF) as f32 / 255.0,
++                    ((raw >> 8) & 0xFF) as f32 / 255.0,
++                    ((raw >> 16) & 0xFF) as f32 / 255.0,
++                    1.0,
++                ]
++            } else {
++                [0.0, 0.0, 0.0, 1.0]
++            };
++            if let Some((_, ov)) = overrides.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
++                if *kind == 2 {
++                    let v = ov.as_i32() as u32;
++                    col = [
++                        (v & 0xFF) as f32 / 255.0,
++                        ((v >> 8) & 0xFF) as f32 / 255.0,
++                        ((v >> 16) & 0xFF) as f32 / 255.0,
++                        1.0,
++                    ];
++                } else {
++                    f = ov.as_f64() as f32;
++                }
++            }
++            params.push((name.clone(), f, col));
++        }
++        for (name, ov) in overrides {
++            if !params.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
++                let v = ov.as_i32() as u32;
++                let col = [
++                    (v & 0xFF) as f32 / 255.0,
++                    ((v >> 8) & 0xFF) as f32 / 255.0,
++                    ((v >> 16) & 0xFF) as f32 / 255.0,
++                    1.0,
++                ];
++                params.push((name.clone(), ov.as_f64() as f32, col));
++            }
++        }
++        Some(crate::render::scene::SceneShader {
++            name: def.name.clone(),
++            bg_tex: def.bg_tex,
++            params,
++        })
++    }
++
++    /// Ink effect id of layer `layer` from FrameLayerEffects (0 = none, 11 = subtract, 13 = shader).
++    pub fn layer_ink_effect(&self, layer: usize) -> u16 {
++        self.frame()
++            .layers
++            .get(layer)
++            .and_then(|l| l.effect.as_ref())
++            .map_or(0, |e| e.effect_id())
++    }
++
++    /// Resolved custom shader of layer `layer`, if any.
++    pub fn layer_shader(&self, layer: usize) -> Option<crate::render::scene::SceneShader> {
++        let sref = self.frame().layers.get(layer)?.effect.as_ref()?.shader.as_ref()?;
++        let ov = self.layer_shader_params.get(&layer).map(|v| v.as_slice()).unwrap_or(&[]);
++        self.resolve_shader(sref, ov)
++    }
++
++    /// Resolved whole-frame custom shader (e.g. CRT.fx), if any.
++    pub fn frame_shader(&self) -> Option<crate::render::scene::SceneShader> {
++        let sref = self.frame().effect.as_ref()?.shader.as_ref()?;
++        self.resolve_shader(sref, &self.frame_shader_params)
++    }
++
+     /// Re-order the objects (not backdrops) so ones lower on screen are in front. They keep
+     /// the set of depths they had, so backdrops stay where they were.
+     pub(crate) fn sort_by_y(&mut self) {
+@@ -534,6 +627,8 @@ impl Runtime {
+         self.named_timers.clear();
+         self.timers_fired.clear();
+         self.frame_tint = [255; 3];
++        self.frame_shader_params.clear();
++        self.layer_shader_params.clear();
+         self.next_z = 0;
+         self.min_z = 0;
+         self.tick = 0;
+@@ -770,6 +865,9 @@ impl Runtime {
+             let mut keys = self.ext_shared.keys.borrow_mut();
+             keys.clear();
+             keys.extend(input.down.iter().copied());
++            let mut pressed = self.ext_shared.keys_pressed.borrow_mut();
++            pressed.clear();
++            pressed.extend(input.pressed.iter().copied());
+         }
+         let dt = 1000.0 / self.frame_rate as f64;
+         self.audio.update(dt);
+@@ -857,7 +955,6 @@ impl Runtime {
+         }
+         self.triggered_pass = events::Trigger::None;
+         self.run_events(input, None);
+-        self.group_just_activated.clear();
+         self.timers_fired.clear();
+         for w in self.instances.iter_mut().filter_map(|i| i.widget.as_mut()) {
+             w.clear_events();
+@@ -1374,21 +1471,11 @@ impl Runtime {
+     fn set_group_enabled(&mut self, id: u16, on: bool) {
+         if on {
+             if self.groups_disabled.remove(&id) {
+-                // Find the group header event so "on group activation" can fire.
+-                for (gi, g) in self.events.groups.iter().enumerate() {
+-                    let is_header = g.conditions.first().is_some_and(|c| {
+-                        c.num == -10
+-                            && matches!(c.params.first().map(|p| &p.value),
+-                                Some(crate::ctf_loader::events::Param::Group { id: gid, .. }) if *gid == id)
+-                    });
+-                    if is_header {
+-                        // The first event inside the group carries the activation trigger.
+-                        self.group_just_activated.insert(gi as u32 + 1);
+-                    }
+-                }
++                self.group_just_activated.insert(id as u32);
+             }
+         } else {
+             self.groups_disabled.insert(id);
++            self.group_just_activated.remove(&(id as u32));
+         }
+     }
+ 
+@@ -1718,6 +1805,13 @@ impl Runtime {
+                 ObjectKind::Text => format!("{}: {}", obj.name, inst.text),
+                 _ => obj.name.clone(),
+             };
++            let shader = if inst.ink_effect == 13 {
++                obj.shader
++                    .as_ref()
++                    .and_then(|sref| self.resolve_shader(sref, &inst.shader_params))
++            } else {
++                None
++            };
+             v.push((
+                 inst.z,
+                 SceneItem {
+@@ -1727,6 +1821,7 @@ impl Runtime {
+                     visual,
+                     tint: inst.tint,
+                     ink_effect: inst.ink_effect,
++                    shader,
+                     visible: inst.visible,
+                     background: inst.background,
+                     label,

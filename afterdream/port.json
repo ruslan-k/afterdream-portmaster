@@ -1,0 +1,43 @@
+{
+  "version": 4,
+  "name": "afterdream.zip",
+  "items": [
+    "Afterdream.sh",
+    "afterdream"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "Afterdream",
+    "porter": [
+      "ruslan-k"
+    ],
+    "desc": "Get lost in a lucid dream, bending the lines between reality and fiction. Utilize the strange camera to navigate through the ghosts' mysterious residence in this 2D psychological horror adventure by Jesse Makkonen.",
+    "desc_md": null,
+    "inst": "Extract afterdream_gog.exe from your GOG installer (setup_afterdream_*.exe) and copy it into ports/afterdream/gamedata/afterdream_gog.exe. Press Select + Start at any time to exit.",
+    "inst_md": null,
+    "genres": [
+      "adventure",
+      "horror"
+    ],
+    "image": null,
+    "rtr": false,
+    "exp": false,
+    "runtime": [],
+    "store": [
+      {
+        "name": "GOG",
+        "gameurl": "https://www.gog.com/en/game/afterdream",
+        "developerurl": "https://jessemakkonen.com/"
+      }
+    ],
+    "availability": "paid",
+    "reqs": [
+      "aarch64",
+      "opengl"
+    ],
+    "arch": [
+      "aarch64"
+    ],
+    "min_glibc": "2.38"
+  }
+}

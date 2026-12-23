@@ -1,0 +1,12 @@
+KlikCore 2 (v2.0.16, customized for Afterdream on ARM64 Linux / Wayland / OpenGL ES 2.0)
+Upstream project: https://github.com/Jackhiles/KlikCore2
+License: Dual-licensed under MIT OR Apache-2.0.
+
+Customizations included in bin/klikcore.aarch64:
+- Fusion 2.5+ LZ4 mode-8 sprite decoding with separate 4-byte-aligned alpha planes
+- Fusion 2.5+ Param 68 fused multi-alterable-value + flag conditions
+- Embedded BinaryFiles (0x2238) in-memory extraction (PressStart2P-Regular.ttf, Silver.ttf, dialogue_*.ini)
+- Native XBOXGamepad.mfx extension with multi-pad evdev merging (gilrs) and Select+Start hotkey exit
+- Fusion 2.5+ custom shader pipeline (0x2243/0x2255/0x3345/0x3349) with GLSL ES 1.00 ports of all 15 Afterdream shaders (CRT, PixelOutline_with_alpha, AlphaDither, CharacterColorsNovel, Lens, blur_mask, ColorBurn, ColorDodge, LinearDodge, LinearDodgeAlpha, screen_alpha, saturation_mask, color_dodge_alpha, BrightnessContrast, CS_Glow)
+- Wayland + EGL native OpenGL ES 2.0 backend with zero XWayland / desktop libGL dependency
+- Fusion 2.5 event semantics fixes (RGB channel clamping, OR-demoted triggered events, On-group-activation scope, post-fastloop LoopIndex retention, 1-based GlobalValueExpression for INI++ save/load)

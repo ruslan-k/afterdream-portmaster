@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./Afterdream.sh</path>
+    <name>Afterdream</name>
+    <desc>Get lost in a lucid dream, bending the lines between reality and fiction. Utilize the strange camera to navigate through the ghosts' mysterious residence in this 2D psychological horror adventure by Jesse Makkonen.</desc>
+    <developer>Jesse Makkonen</developer>
+    <publisher>Feardemic</publisher>
+    <genre>Adventure, Horror</genre>
+    <releasedate>20230928T000000</releasedate>
+  </game>
+</gameList>
