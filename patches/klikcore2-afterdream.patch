@@ -522,7 +522,7 @@ index bafc5d3..4905f23 100644
      /// `to_view` maps a window position into it and `scroll` is the frame's current scroll.
      pub fn apply(
 diff --git a/src/render/mod.rs b/src/render/mod.rs
-index 3375e2d..647470d 100644
+index 3375e2d..c6db07f 100644
 --- a/src/render/mod.rs
 +++ b/src/render/mod.rs
 @@ -10,6 +10,7 @@ pub mod scene;
@@ -574,7 +574,15 @@ index 3375e2d..647470d 100644
      fonts: text::Fonts,
      audio: audio_out::AudioOut,
      offscreen: Option<Offscreen>,
-@@ -1232,7 +1246,49 @@ impl Viewer {
+@@ -1076,6 +1090,7 @@ impl Viewer {
+     fn on_frame_changed(&mut self) {
+         self.shown_frame = self.rt.frame_log.len();
+         self.scroll = Vec2::ZERO;
++        self.tick_acc = 0.0;
+         self.layer_off = vec![false; self.rt.frame().layers.len().max(1)];
+         let line = format!("frame {} \"{}\"", self.rt.frame_index, self.rt.frame().name);
+         self.log.line(&line);
+@@ -1232,7 +1247,49 @@ impl Viewer {
          let view = self.view_size();
          let scroll = self.current_scroll();
          let frame = self.rt.frame_index;
@@ -625,7 +633,30 @@ index 3375e2d..647470d 100644
      }
  
      /// Debug keys. Function keys and Ctrl combinations are reserved for the viewer;
-@@ -1566,15 +1622,18 @@ impl Viewer {
+@@ -1431,6 +1488,22 @@ impl Viewer {
+             self.tick_acc -= dt;
+             self.step();
+         }
++        // In Clickteam Fusion 2.5, a newly loaded frame executes its initial
++        // Start of Frame (tick 0) pass before it is rendered for the first time.
++        // Without this, a Jump to frame at the end of a tick leaves the new frame
++        // at tick 0 (editor camera position, unscaled FADE/overlay objects) and
++        // draws that uninitialized frame once before Start of Frame runs.
++        let mut init_steps = 0;
++        while self.running
++            && !self.rt.finished
++            && self.rt.tick == 0
++            && self.rt.transition.is_none()
++            && init_steps < 8
++        {
++            self.step();
++            self.tick_acc = 0.0;
++            init_steps += 1;
++        }
+         for (path, args) in std::mem::take(&mut self.rt.launch_requests) {
+             self.launch_program(&path, &args);
+         }
+@@ -1566,15 +1639,18 @@ impl Viewer {
                  eprintln!("scene: layer {} at {:.0},{:.0} {} ink {} tint {:?}{} \"{}\"", i.layer, i.x, i.y, what, i.ink_effect, i.tint, if i.visible { "" } else { " hidden" }, i.label);
              }
          }
@@ -647,7 +678,7 @@ index 3375e2d..647470d 100644
          // With a high-resolution pack the off-screen image is window-sized (one scale for
          // both axes; stretching is left to the final blit), so the pack's detail survives.
          let hi_res = use_offscreen && self.pack_scale > 1.01 && screen_scale > 1.0;
-@@ -1627,62 +1686,116 @@ impl Viewer {
+@@ -1627,62 +1703,116 @@ impl Viewer {
              })
              .collect();
  
@@ -802,7 +833,7 @@ index 3375e2d..647470d 100644
          }
          let (origin, scale) = (screen_origin, screen_scale);
  
-@@ -1768,7 +1881,7 @@ impl Viewer {
+@@ -1768,7 +1898,7 @@ impl Viewer {
          }
      }
  
@@ -811,7 +842,7 @@ index 3375e2d..647470d 100644
          let b = self.item_bounds(item);
          // Cull against the visible part of the world for this layer.
          let visible_world = Rect::new(xf.scroll.x, xf.scroll.y, view.x, view.y);
-@@ -1813,6 +1926,39 @@ impl Viewer {
+@@ -1813,6 +1943,39 @@ impl Viewer {
                          }
                          _ => {}
                      }
@@ -851,7 +882,7 @@ index 3375e2d..647470d 100644
                      let material = self.inks.for_effect(item.ink_effect);
                      if let Some(m) = material {
                          gl_use_material(m);
-@@ -1900,8 +2046,10 @@ impl Viewer {
+@@ -1900,8 +2063,10 @@ impl Viewer {
                  } else {
                      face.as_deref().and_then(|n| self.fonts.installed(n)).or(f)
                  };
@@ -864,7 +895,7 @@ index 3375e2d..647470d 100644
                  let px = size_override.unwrap_or(px);
                  let mut c = rgba(*color);
                  c.a = item.tint[3] as f32 / 255.0;
-@@ -1963,9 +2111,10 @@ impl Viewer {
+@@ -1963,9 +2128,10 @@ impl Viewer {
                  };
                  // Snapshot what has been drawn so far, then redraw this region distorted.
                  let (tw, th) = (off.size.0 as f32, off.size.1 as f32);
@@ -877,7 +908,7 @@ index 3375e2d..647470d 100644
                  let src = Rect::new(p.x, p.y, size.x, size.y);
                  let flip = OFFSCREEN_FLIP_Y;
                  let (v0, v1) = if flip {
-@@ -2217,6 +2366,7 @@ pub async fn run(game: GameData, opts: ViewerOptions) {
+@@ -2217,6 +2383,7 @@ pub async fn run(game: GameData, opts: ViewerOptions) {
          rt,
          textures: Textures::default(),
          inks: InkMaterials::new(),

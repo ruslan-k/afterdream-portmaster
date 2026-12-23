@@ -22,7 +22,7 @@ Tested live on **Anbernic RG Vita PRO** (RK3576, ARM64, Mali-G52, `1920x1080` OL
 
 ## Quick Installation (Prebuilt Release)
 
-1. Download **`Afterdream-PortMaster-v0.1.1.zip`** from [GitHub Releases](https://github.com/ruslan-k/afterdream-portmaster/releases).
+1. Download **`Afterdream-PortMaster-v0.1.2.zip`** from [GitHub Releases](https://github.com/ruslan-k/afterdream-portmaster/releases).
 2. Extract it into your device's ports directory (e.g. `/storage/roms/ports/` on ROCKNIX TF2) so you have:
    ```text
    ports/
@@ -78,7 +78,7 @@ Built against upstream [`Jackhiles/KlikCore2`](https://github.com/Jackhiles/Klik
   - Implements `Param 68` fused multi-alterable-value + flag conditions (3,537 occurrences).
   - Implements native `XBOXGamepad.mfx` (`src/runtime/ext/xboxgamepad.rs`), merges multi-device `gilrs` gamepads (for handhelds running InputPlumber / dual-evdev setups), and adds `KLIKCORE_HOTKEY_EXIT=1` (`Select + Start`).
   - Adds `INI++15` `SaveToString$` / `LoadFromString`, `Control X` edge-triggered key press, `kcfile` `NameExists` / `AppDataDirectory$`, `Active/-83` `CompareXScale`, and `KLIKCORE_MAX_FPS=60` tick cap.
-  - Fixes `RGB(r,g,b)` channel clamping to `0..=255` (preventing negative color grading channels from wrapping to 236+ in `ColorDodge`), Fusion 2.5+ fused 2-parameter `SetX+SetY` (`num 2`) and `SetY+SetX` (`num 3`) actions (1,406 occurrences covering interaction prompts, brackets/arrows, dynamic lights, puzzles, and camera panning), integer pixel snapping + nearest filtering for embedded pixel fonts, `OR`-demoted triggered events (`OPTIONS` / `Start` pause menu on gamepad), `On group activation` for any event inside a group, post-fastloop `LoopIndex` retention (`NEW GAME` / `CONTINUE` / Save Points), and 1-based `GlobalValueExpression` (`Param 52`) matching `GlobalValue(n)` for lossless 220-variable save/load.
+  - Fixes `RGB(r,g,b)` channel clamping to `0..=255` (preventing negative color grading channels from wrapping to 236+ in `ColorDodge`), Fusion 2.5+ fused 2-parameter `SetX+SetY` (`num 2`) and `SetY+SetX` (`num 3`) actions (1,406 occurrences covering interaction prompts, brackets/arrows, dynamic lights, puzzles, and camera panning), pre-render `Start of Frame` (tick 0) execution on frame loads (eliminating the brief flash of uninitialized rooms during scene transitions), integer pixel snapping + nearest filtering for embedded pixel fonts, `OR`-demoted triggered events (`OPTIONS` / `Start` pause menu on gamepad), `On group activation` for any event inside a group, post-fastloop `LoopIndex` retention (`NEW GAME` / `CONTINUE` / Save Points), and 1-based `GlobalValueExpression` (`Param 52`) matching `GlobalValue(n)` for lossless 220-variable save/load.
 - **Native Wayland + EGL Backend:** prefers `WaylandWithX11Fallback` + `EGLWithGLXFallback` + `ServerOnly` decorations so the game runs directly on Sway/ROCKNIX with zero XWayland overhead.
 
 ## Building `klikcore.aarch64` from Source
